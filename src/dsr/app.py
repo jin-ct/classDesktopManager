@@ -637,6 +637,7 @@ class App:
             self.watcher.rescan()
         if self.dl_watcher:
             self.dl_watcher.rescan()
+        self._ui(self.refresh_main)
         _log("已移动：%s -> %s" % (src, target))
         self._show({
             "title": "搞定啦！",
@@ -775,6 +776,7 @@ class App:
             self.watcher.rescan()
         if self.dl_watcher:
             self.dl_watcher.rescan()
+        self._ui(self.refresh_main)
         body = ["成功归档 %d 个文件" % done]
         if fail:
             body.append("有 %d 个没能移动" % fail)

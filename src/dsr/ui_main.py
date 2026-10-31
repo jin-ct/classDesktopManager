@@ -9,44 +9,16 @@ import os
 import tkinter as tk
 from tkinter import messagebox
 
-from . import config, paths
-from .uishared import (ACCENT, ACCENT_D, BG, BORDER, CARD, DANGER, MUTED, OK,
-                       SOFT, TEXT, WARN, center, font as _font, px, short_path)
+from . import config, paths, winapi
+from .uishared import (ACCENT, BG, CARD, MUTED, OK, SOFT, TEXT,
+                       ScrollFrame, center, font as _font, px, short_path)
+from .ui_widgets import Card, FlatButton, PageHeader
 
-WIDTH = px(560)
-HEIGHT = px(680)
-
-
-class FlatButton(tk.Button):
-    def __init__(self, master, text, command, kind="ghost", width=None, **kw):
-        colors = {
-            "primary": (ACCENT, "#FFFFFF", ACCENT_D),
-            "ghost": ("#FFFFFF", TEXT, "#E8EEF6"),
-            "warn": (WARN, "#FFFFFF", "#96601A"),
-            "danger": ("#FFFFFF", DANGER, "#FBEAEA"),
-        }[kind]
-        bg, fg, active = colors
-        super().__init__(
-            master, text=text, command=command, bg=bg, fg=fg,
-            activebackground=active, activeforeground=fg,
-            relief="flat", bd=0, highlightthickness=1,
-            highlightbackground=BORDER if kind == "ghost" else bg,
-            highlightcolor=BORDER if kind == "ghost" else bg,
-            font=_font(10, kind == "primary"), cursor="hand2",
-            padx=px(14), pady=px(8), **kw)
-        if width:
-            self.configure(width=width)
-
-
-class Card(tk.Frame):
-    def __init__(self, master, title=None, **kw):
-        super().__init__(master, bg=CARD, highlightthickness=1,
-                         highlightbackground=BORDER, **kw)
-        self.body = self
-        if title:
-            tk.Label(self, text=title, bg=CARD, fg=MUTED,
-                     font=_font(9, True)).pack(anchor="w", padx=px(14),
-                                               pady=(px(10), px(2)))
+_WORK = winapi.work_area()
+WIDTH = min(px(560), int(_WORK[2] * 0.92))
+HEIGHT = min(px(680), int((_WORK[3] - _WORK[1]) * 0.92))
+MIN_WIDTH = min(px(480), WIDTH)
+MIN_HEIGHT = min(px(480), HEIGHT)
 
 
 class MainWindow:
@@ -55,7 +27,8 @@ class MainWindow:
         self.win = tk.Toplevel(app.root)
         self.win.title(paths.APP_NAME)
         self.win.configure(bg=BG)
-        self.win.resizable(False, False)
+        self.win.resizable(True, True)
+        self.win.minsize(MIN_WIDTH, MIN_HEIGHT)
         self.win.protocol("WM_DELETE_WINDOW", self.on_close)
         try:
             self.win.iconbitmap(paths.asset_path("app.ico"))
@@ -63,6 +36,9 @@ class MainWindow:
             pass
         self._build()
         center(self.win, WIDTH, HEIGHT)
+        self.win.bind("<Configure>", self._on_resize)
+        self.win.bind("<MouseWheel>",
+                      lambda e: self.scroll.on_wheel(e))
         self.refresh()
 
     # ------------------------------------------------------------ 构建
@@ -87,20 +63,15 @@ class MainWindow:
             pass
 
     def _build(self):
-        # ---- 顶部横幅
-        head = tk.Frame(self.win, bg=ACCENT, height=px(84))
-        head.pack(fill="x")
-        head.pack_propagate(False)
-        tk.Label(head, text="classDesktopManager", bg=ACCENT, fg="#FFFFFF",
-                 font=_font(16, True)).pack(anchor="w", padx=px(18),
-                                            pady=(px(14), 0))
-        self.lbl_status = tk.Label(head, text="", bg=ACCENT, fg="#D6E4F5",
-                                   font=_font(9), anchor="w")
-        self.lbl_status.pack(anchor="w", padx=px(18), pady=(px(2), 0))
+        head = PageHeader(
+            self.win, "classDesktopManager",
+            "把教学文件放进对应的科目文件夹", height=84, title_size=16)
+        self.lbl_status = head.subtitle_label
 
         # ---- 底栏先占位，内容再高也不会把按钮挤出去
         foot = tk.Frame(self.win, bg=BG)
         foot.pack(side="bottom", fill="x", padx=px(14), pady=(0, px(12)))
+        self.foot = foot
         tk.Label(foot, text="v%s · 单击托盘图标可打开本窗口或退出"
                  % paths.APP_VERSION, bg=BG, fg=MUTED,
                  font=_font(8)).pack(side="left")
@@ -108,8 +79,10 @@ class MainWindow:
                    "danger").pack(side="right")
         FlatButton(foot, "关于", self._about).pack(side="right", padx=(0, px(8)))
 
-        wrap = tk.Frame(self.win, bg=BG)
-        wrap.pack(fill="both", expand=True, padx=px(14), pady=px(12))
+        scroll = ScrollFrame(self.win, bg=BG)
+        scroll.pack(fill="both", expand=True, padx=px(14), pady=px(12))
+        self.scroll = scroll
+        wrap = scroll.body
 
         # ---- 状态卡
         card = Card(wrap)
@@ -150,6 +123,7 @@ class MainWindow:
         sb.pack(side="right", fill="y")
         self.list_subjects.pack(side="left", fill="both", expand=True)
         self.list_subjects.bind("<Double-Button-1>", self._open_selected)
+        self.list_subjects.bind("<Return>", self._open_selected)
 
         # ---- 最近记录
         card3 = Card(wrap, "最近的归档记录")
@@ -160,6 +134,10 @@ class MainWindow:
             state="disabled", padx=px(8), pady=px(6))
         self.txt_log.pack(fill="both", expand=True, padx=px(14),
                           pady=(px(4), px(12)))
+        self._status_labels = [
+            self.lbl_desktop, self.lbl_downloads, self.lbl_subjects,
+            self.lbl_mode, self.lbl_kinds,
+        ]
 
     def _row(self, card, label, attr):
         row = tk.Frame(card, bg=CARD)
@@ -171,6 +149,14 @@ class MainWindow:
                        wraplength=WIDTH - px(150))
         lbl.pack(side="left", fill="x", expand=True)
         setattr(self, attr, lbl)
+
+    def _on_resize(self, event):
+        if event.widget is not self.win:
+            return
+        wrap = max(px(220), event.width - px(175))
+        labels = getattr(self, "_status_labels", [])
+        for lbl in labels:
+            lbl.configure(wraplength=wrap)
 
     # ------------------------------------------------------------ 刷新
     def refresh(self):
@@ -196,6 +182,7 @@ class MainWindow:
             text=dl_text,
             fg=TEXT if watch_dl else MUTED)
         names = config.subject_names(cfg)
+        self._subjects = names
         self.lbl_subjects.configure(text="%d 个 · %s" % (
             len(names), "、".join(names[:6]) + ("…" if len(names) > 6 else "")))
         mode = cfg.get("detect_mode", "smart")
@@ -223,7 +210,9 @@ class MainWindow:
         for n in names:
             exists = os.path.isdir(os.path.join(desktop, n))
             self.list_subjects.insert(
-                "end", "  %s   %s" % ("[已有]" if exists else "[待建]", n))
+                "end", "  %s   %s" % (
+                    "[已有]" if exists else "[待建]",
+                    config.short_name(n, 38)))
 
         hist = config.load_history()[-14:]
         self.txt_log.configure(state="normal")
@@ -248,8 +237,8 @@ class MainWindow:
         sel = self.list_subjects.curselection()
         if not sel:
             return
-        raw = self.list_subjects.get(sel[0])
-        name = raw.split("]", 1)[-1].strip()
+        names = getattr(self, "_subjects", [])
+        name = names[sel[0]] if sel[0] < len(names) else ""
         if name:
             self.app.open_subject_folder(name)
 

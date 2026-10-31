@@ -10,30 +10,13 @@ import tkinter as tk
 from tkinter import simpledialog
 
 from . import config, paths, winapi
-from .uishared import (BG, BORDER, CARD, DANGER, MUTED, OK, SOFT, TEXT, WARN,
+from .uishared import (BG, CARD, MUTED, SOFT, TEXT, WARN,
                        center as _center, font as _font, px, short_path)
+from .ui_widgets import Card, FlatButton, PageHeader
 
 WA = winapi.work_area()
 W = min(px(580), int(WA[2] * 0.92))
 H = min(px(620), int((WA[3] - WA[1]) * 0.92))
-
-
-class FlatButton(tk.Button):
-    def __init__(self, master, text, command, kind="ghost", **kw):
-        colors = {
-            "primary": (OK, "#FFFFFF", "#276749"),
-            "ghost": ("#FFFFFF", TEXT, "#E8EEF6"),
-            "warn": (WARN, "#FFFFFF", "#96601A"),
-            "danger": ("#FFFFFF", DANGER, "#FBEAEA"),
-        }[kind]
-        bg, fg, active = colors
-        super().__init__(master, text=text, command=command, bg=bg, fg=fg,
-                         activebackground=active, activeforeground=fg,
-                         relief="flat", bd=0, highlightthickness=1,
-                         highlightbackground=BORDER if kind == "ghost" else bg,
-                         highlightcolor=BORDER if kind == "ghost" else bg,
-                         font=_font(10, kind != "ghost"), cursor="hand2",
-                         padx=px(14), pady=px(7), **kw)
 
 
 class FolderPicker:
@@ -62,9 +45,8 @@ class FolderPicker:
         self._build()
         _center(self.win, W, H, bias=4)
         self.set_file(path, size, origin, kind, on_done)
-        self.win.bind("<MouseWheel>", lambda e: self.scroll.on_wheel(e))
         self.win.bind("<Escape>", lambda e: self._cancel())
-        self.win.bind("<Return>", lambda e: self._confirm())
+        self.win.bind("<Return>", self._confirm_on_return)
 
     # ------------------------------------------------------------ 基础
     def alive(self):
@@ -79,6 +61,7 @@ class FolderPicker:
         self.win.deiconify()
         self.win.lift()
         self.win.focus_force()
+        self.lst.focus_set()
 
     def hide(self):
         try:
@@ -88,22 +71,16 @@ class FolderPicker:
 
     # ------------------------------------------------------------ 构建
     def _build(self):
-        head = tk.Frame(self.win, bg=WARN, height=px(70))
-        head.pack(fill="x")
-        head.pack_propagate(False)
-        tk.Label(head, text="这个文件放在哪儿呢？", bg=WARN, fg="#FFFFFF",
-                 font=_font(14, True)).pack(anchor="w", padx=px(18),
-                                            pady=(px(10), 0))
-        tk.Label(head, text="选好文件夹后我会把文件移过去，并记住这次选择",
-                 bg=WARN, fg="#FDF0D5", font=_font(9)).pack(anchor="w",
-                                                             padx=px(18))
+        PageHeader(
+            self.win, "这个文件放在哪儿呢？",
+            "选好文件夹后我会把文件移过去，并记住这次选择",
+            color=WARN, subtitle_color="#FDF0D5", title_size=14, height=70)
 
         wrap = tk.Frame(self.win, bg=BG)
         wrap.pack(fill="both", expand=True, padx=px(14), pady=px(10))
 
         # ---- 文件信息卡
-        info = tk.Frame(wrap, bg=CARD, highlightthickness=1,
-                        highlightbackground=BORDER)
+        info = Card(wrap)
         info.pack(fill="x")
         row = tk.Frame(info, bg=CARD)
         row.pack(fill="x", padx=px(14), pady=(px(10), px(4)))
@@ -123,8 +100,7 @@ class FolderPicker:
         tk.Frame(info, bg=CARD, height=px(6)).pack()
 
         # ---- 文件夹列表
-        card = tk.Frame(wrap, bg=CARD, highlightthickness=1,
-                        highlightbackground=BORDER)
+        card = Card(wrap)
         card.pack(fill="both", expand=True, pady=(px(10), 0))
         tk.Label(card, text="放到哪个文件夹（桌面下）", bg=CARD, fg=MUTED,
                  font=_font(9, True)).pack(anchor="w", padx=px(14),
@@ -143,6 +119,7 @@ class FolderPicker:
         self.lst.pack(side="left", fill="both", expand=True)
         self.lst.bind("<<ListboxSelect>>", lambda e: self._on_select())
         self.lst.bind("<Double-Button-1>", lambda e: self._confirm())
+        self.lst.bind("<MouseWheel>", self._on_wheel)
 
         brow = tk.Frame(card, bg=CARD)
         brow.pack(fill="x", padx=px(14), pady=(px(2), px(8)))
@@ -163,8 +140,9 @@ class FolderPicker:
         # ---- 底部
         foot = tk.Frame(self.win, bg=BG)
         foot.pack(fill="x", padx=px(14), pady=(0, px(12)))
-        FlatButton(foot, "移入这个文件夹", self._confirm,
-                   "primary").pack(side="right")
+        self.btn_confirm = FlatButton(
+            foot, "移入这个文件夹", self._confirm, "success")
+        self.btn_confirm.pack(side="right")
         FlatButton(foot, "取消", self._cancel).pack(side="right", padx=px(8))
 
         self._reload()
@@ -194,11 +172,10 @@ class FolderPicker:
         for n in self._names:
             exists = os.path.isdir(os.path.join(desktop, n))
             self.lst.insert("end", "  %s   %s"
-                            % ("[已有]" if exists else "[待建]", n))
-        if self._names:
-            self.lst.selection_clear(0, "end")
-            self.lst.selection_set(0)
-            self.lst.see(0)
+                            % ("[已有]" if exists else "[待建]",
+                               config.short_name(n, 40)))
+        self.lst.selection_clear(0, "end")
+        self.lst.yview_moveto(0)
         self._on_select()
 
     def _selected_name(self):
@@ -214,8 +191,24 @@ class FolderPicker:
                 text="记住：以后「%s」类型的文件都放进「%s」"
                      % (config.file_ext(self.path) or "这种", name))
             self.chk.configure(state="normal")
+            self.btn_confirm.configure(state="normal")
         else:
             self.chk.configure(state="disabled")
+            self.btn_confirm.configure(state="disabled")
+
+    def _on_wheel(self, ev):
+        if not self._names:
+            return
+        steps = int(-ev.delta / 120)
+        if not steps:
+            steps = -1 if ev.delta > 0 else 1
+        self.lst.yview_scroll(steps, "units")
+
+    def _confirm_on_return(self, _event=None):
+        if self._selected_name():
+            self._confirm()
+            return "break"
+        return None
 
     def _new_folder(self):
         name = simpledialog.askstring("新建文件夹", "新文件夹的名称：",

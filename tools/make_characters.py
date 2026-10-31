@@ -245,7 +245,7 @@ CHARACTERS = {
     ),
 }
 # 另外两个形象（绫宁宁 / 初音未来）是下载的 Q 版素材，
-# 由 tools/make_guest_characters.py 生成，不在这里画。
+# Q 版人物素材已作为最终 PNG 随应用资源提交，不在这里绘制。
 
 
 def add_shadow(img):

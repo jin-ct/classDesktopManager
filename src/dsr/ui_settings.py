@@ -11,9 +11,10 @@ import tkinter as tk
 from tkinter import messagebox, simpledialog
 
 from . import config, lesson, paths, winapi
-from .uishared import (ACCENT, ACCENT_D, BG, BORDER, CARD, DANGER, MUTED, OK,
-                       SOFT, TEXT, WARN, ScrollFrame,
-                       center as _center, font as _font, px, short_path)
+from .uishared import (ACCENT, BG, BORDER, CARD, MUTED, SOFT, TEXT,
+                       ScrollFrame, center as _center, font as _font, px,
+                       short_path)
+from .ui_widgets import Card, FlatButton, PageHeader
 
 WA = winapi.work_area()
 W = min(px(620), int(WA[2] * 0.92))
@@ -25,27 +26,11 @@ CORNERS = [("br", "右下角（推荐）"), ("bl", "左下角"),
 MODES = [("smart", "智能"), ("usb", "仅 U 盘"), ("all", "所有新文件")]
 
 
-class FlatButton(tk.Button):
-    def __init__(self, master, text, command, kind="ghost", **kw):
-        colors = {
-            "primary": (ACCENT, "#FFFFFF", ACCENT_D),
-            "ghost": ("#FFFFFF", TEXT, "#E8EEF6"),
-            "danger": ("#FFFFFF", DANGER, "#FBEAEA"),
-        }[kind]
-        bg, fg, active = colors
-        super().__init__(master, text=text, command=command, bg=bg, fg=fg,
-                         activebackground=active, activeforeground=fg,
-                         relief="flat", bd=0, highlightthickness=1,
-                         highlightbackground=BORDER if kind == "ghost" else bg,
-                         highlightcolor=BORDER if kind == "ghost" else bg,
-                         font=_font(10, kind == "primary"), cursor="hand2",
-                         padx=px(14), pady=px(6), **kw)
-
-
 class SettingsWindow:
     def __init__(self, app):
         self.app = app
         self.cfg = copy.deepcopy(app.cfg)
+        self._draft_valid = False
         self.win = tk.Toplevel(app.root)
         self.win.title("设置 - %s" % paths.APP_NAME)
         self.win.configure(bg=BG)
@@ -59,6 +44,8 @@ class SettingsWindow:
         self._build()
         _center(self.win, W, H, bias=5)
         self.win.bind("<MouseWheel>", self._on_wheel)
+        self.win.bind("<Escape>", lambda e: self.hide())
+        self.win.bind("<Control-s>", lambda e: self.save())
 
     # ------------------------------------------------------------ 基础
     def alive(self):
@@ -69,12 +56,16 @@ class SettingsWindow:
 
     def show(self):
         if self.alive():
+            if not self._draft_valid:
+                self._reload_draft()
             self.win.deiconify()
             self.win.lift()
             self.win.focus_force()
+            self._draft_valid = True
 
     def hide(self):
         try:
+            self._draft_valid = False
             self.win.withdraw()
         except Exception:
             pass
@@ -85,17 +76,42 @@ class SettingsWindow:
             return tk.BooleanVar(value=bool(val))
         return tk.Variable(value=val)
 
+    def _reload_draft(self):
+        """Discard hidden-window edits and synchronize with the live config."""
+        self.cfg = copy.deepcopy(self.app.cfg)
+        values = {
+            "v_autostart": ("autostart", False),
+            "v_start_min": ("start_minimized", True),
+            "v_close_tray": ("close_to_tray", True),
+            "v_sound": ("sound", True),
+            "v_move": ("show_move_button", True),
+            "v_open": ("show_open_button", True),
+            "v_paused": ("paused", False),
+            "v_character": ("character", "teacher_f"),
+            "v_corner": ("corner", "br"),
+            "v_mode": ("detect_mode", "smart"),
+            "v_duration": ("duration", 14),
+            "v_ask": ("ask_unknown", True),
+            "v_force": ("force_archive", False),
+            "v_downloads": ("watch_downloads", False),
+            "v_lesson": ("classisland_enabled", False),
+            "v_lesson_auto": ("classisland_auto", False),
+        }
+        for attr, (key, default) in values.items():
+            var = getattr(self, attr, None)
+            if var is not None:
+                var.set(self.cfg.get(key, default))
+        auto_kinds = config.auto_kinds(self.cfg)
+        for kind, var in self.v_kinds.items():
+            var.set(kind in auto_kinds)
+        self._refresh_ci_label()
+        self._refresh_dl_label()
+        self._reload_subjects()
+
     # ------------------------------------------------------------ 构建
     def _build(self):
-        head = tk.Frame(self.win, bg=ACCENT, height=px(72))
-        head.pack(fill="x")
-        head.pack_propagate(False)
-        tk.Label(head, text="设置", bg=ACCENT, fg="#FFFFFF",
-                 font=_font(15, True)).pack(anchor="w", padx=px(18),
-                                            pady=(px(10), 0))
-        tk.Label(head, text="修改后记得点击底部的「保存设置」",
-                 bg=ACCENT, fg="#D6E4F5", font=_font(9)).pack(
-            anchor="w", padx=px(18))
+        PageHeader(self.win, "设置",
+                   "修改后记得点击底部的「保存设置」")
 
         wrap = ScrollFrame(self.win, bg=BG)
         wrap.pack(fill="both", expand=True, padx=px(14), pady=px(10))
@@ -291,12 +307,8 @@ class SettingsWindow:
         self._reload_subjects()
 
     def _card(self, parent, title):
-        outer = tk.Frame(parent, bg=CARD, highlightthickness=1,
-                         highlightbackground=BORDER)
+        outer = Card(parent, title)
         outer.pack(fill="x", pady=(0, px(10)))
-        tk.Label(outer, text=title, bg=CARD, fg=MUTED,
-                 font=_font(9, True)).pack(anchor="w", padx=px(14),
-                                           pady=(px(10), px(4)))
         return outer
 
     def _check(self, parent, text, var, side=None):
@@ -381,7 +393,8 @@ class SettingsWindow:
             exists = os.path.isdir(os.path.join(desktop, s.get("name", "")))
             kws = "、".join(s.get("keywords", [])[:4])
             self.lst.insert("end", "%s %s   [%s]" % (
-                "[已有]" if exists else "[待建]", s.get("name", ""), kws))
+                "[已有]" if exists else "[待建]",
+                config.short_name(s.get("name", ""), 24), kws))
 
     def _selected(self):
         sel = self.lst.curselection()
@@ -464,22 +477,40 @@ class SettingsWindow:
     # ------------------------------------------------------------ 动作
     def _preview(self):
         cid = self.v_character.get()
+        subject = "数学"
+        exists = config.subject_exists(self.cfg, subject)
+        move_text = (("移动到「%s」" % subject) if exists
+                     else ("新建「%s」并移入" % subject))
+        buttons = []
+        if self.v_move.get():
+            buttons.append(
+                {"id": "move", "text": move_text, "kind": "primary"})
+        if self.v_open.get():
+            buttons.append(
+                {"id": "other", "text": "放置在其他文件夹", "kind": "ghost"})
+        buttons.append(
+            {"id": "dismiss", "text": "稍后处理", "kind": "ghost"})
+        closable = True
+        if self.v_force.get():
+            buttons = [b for b in buttons if b["id"] != "dismiss"]
+            if not buttons:
+                buttons = [{"id": "other", "text": "放置在其他文件夹",
+                            "kind": "primary"}]
+            closable = False
         spec = {
             "title": "老师好呀，发现一个新文件",
             "body": ["《第三单元数学测试卷.docx》",
                      "大小 128.5 KB · 来自 U 盘 E:\\", ""],
             "hint": "建议归档到「数学」文件夹 · 文件名包含「数学」",
-            "buttons": [
-                {"id": "move", "text": "移动到「数学」", "kind": "primary"},
-                {"id": "other", "text": "放置在其他文件夹", "kind": "ghost"},
-                {"id": "dismiss", "text": "稍后处理", "kind": "ghost"},
-            ],
+            "buttons": buttons,
+            "closable": closable,
             "accent": "#2F855A",
         }
-        old = (self.app.cfg.get("character"), self.app.cfg.get("corner"),
-               self.cfg.get("desktop_path"))
+        old = (self.app.cfg.get("character"), self.app.cfg.get("corner"))
         self.app.cfg["character"] = cid
         self.app.cfg["corner"] = self.v_corner.get()
+        # Preview uses a finite lifetime even in force mode so it cannot trap
+        # the settings window while the user is experimenting.
         self.app._show(spec, duration=max(8, int(self.v_duration.get())))
         self.app.cfg["character"], self.app.cfg["corner"] = old[0], old[1]
 

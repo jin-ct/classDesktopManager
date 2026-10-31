@@ -72,20 +72,34 @@ class ScrollFrame(tk.Frame):
         self.body = tk.Frame(self.canvas, bg=bg)
         self._wid = self.canvas.create_window((0, 0), window=self.body,
                                               anchor="nw")
+        self._canvas_h = 0
         self.body.bind("<Configure>", self._on_body)
         self.canvas.bind("<Configure>", self._on_canvas)
 
     def _on_body(self, _e=None):
+        self._resize_body()
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
 
     def _on_canvas(self, ev):
-        self.canvas.itemconfigure(self._wid, width=ev.width)
+        self._canvas_h = ev.height
+        self._resize_body(width=ev.width)
+
+    def _resize_body(self, width=None):
+        """Stretch short content to the viewport while preserving scrolling."""
+        width = self.canvas.winfo_width() if width is None else width
+        if width <= 1 or self._canvas_h <= 1:
+            return
+        height = max(self._canvas_h, self.body.winfo_reqheight())
+        self.canvas.itemconfigure(self._wid, width=width, height=height)
 
     def on_wheel(self, ev):
         try:
             first, last = self.canvas.yview()
             if first <= 0.0 and last >= 1.0:
                 return
-            self.canvas.yview_scroll(int(-ev.delta / 120), "units")
+            steps = int(-ev.delta / 120)
+            if not steps:
+                steps = -1 if ev.delta > 0 else 1
+            self.canvas.yview_scroll(steps, "units")
         except Exception:
             pass
