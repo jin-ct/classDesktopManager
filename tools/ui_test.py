@@ -60,6 +60,9 @@ class FakeApp:
         pass
 
     def _show(self, spec, duration=None, on_action=None):
+        if self.cfg.get("disable_personification"):
+            from dsr.app import plain_spec
+            spec = plain_spec(spec)
         self.preview = (spec, duration, on_action)
 
     def _spawn(self, _fn, *_args, **_kwargs):
@@ -76,6 +79,7 @@ def main():
     from dsr.ui_pick import FolderPicker
     from dsr.ui_settings import SettingsWindow
     from dsr.ui_widgets import FlatButton
+    from dsr.app import App, PLAIN_COPY, plain_spec
 
     root = tk.Tk()
     root.withdraw()
@@ -92,6 +96,11 @@ def main():
         print("%-4s %s %s" % ("PASS" if condition else "FAIL", name, detail))
         if not condition:
             failures.append(name)
+
+    check("禁用拟人化默认关闭",
+          config.DEFAULTS.get("disable_personification") is False)
+    check("中性文案不含第一人称",
+          all("我" not in text for text in PLAIN_COPY.values()))
 
     main_win = MainWindow(app)
     main_win.show()
@@ -131,6 +140,19 @@ def main():
     settings.v_sound.set(False)
     settings.show()
     check("再次聚焦不会丢弃未保存草稿", settings.v_sound.get() is False)
+    check("拟人化开启时显示人物设置", bool(settings.char_box.winfo_manager()))
+    settings.v_disable_personification.set(True)
+    root.update()
+    check("禁用拟人化后隐藏人物区域",
+          not settings.char_box.winfo_manager())
+    check("禁用后卡片改为中性样式标题",
+          settings.char_card.title_label.cget("text") == "提示样式")
+    check("禁用后仍可预览中性通知",
+          bool(settings.char_preview_button.winfo_manager()))
+    settings.v_disable_personification.set(False)
+    root.update()
+    check("关闭禁用后恢复人物区域",
+          bool(settings.char_box.winfo_manager()))
     settings.hide()
     app.cfg["sound"] = True
     settings.show()
@@ -139,11 +161,69 @@ def main():
     settings.v_force.set(True)
     settings.v_move.set(False)
     settings.v_open.set(False)
+    settings.v_disable_personification.set(True)
     settings._preview()
     preview, _duration, _action = app.preview
     ids = [button["id"] for button in preview["buttons"]]
     check("强制归档预览反映按钮状态", ids == ["other"], str(ids))
     check("强制归档预览隐藏关闭键", preview["closable"] is False)
+    preview_text = " ".join(
+        [preview.get("title", ""), preview.get("hint", "")]
+        + list(preview.get("body") or []))
+    check("中性提示不含第一人称", "我" not in preview_text, preview_text)
+    check("中性预览不绘制人物", preview.get("show_character") is False)
+    check("预览后恢复临时配置",
+          app.cfg.get("disable_personification") is False)
+
+    from dsr import bubbledraw
+    sample = {
+        "title": "老师好呀，发现一个新文件",
+        "body": ["《测试.pdf》"],
+        "hint": "建议归档到「数学」文件夹",
+        "buttons": [{"id": "dismiss", "text": "知道了", "kind": "ghost"}],
+        "character_path": None,
+    }
+    friendly_layout = bubbledraw.build_layout(sample, 1.0)
+    plain_layout = bubbledraw.build_layout(plain_spec(sample), 1.0)
+    check("中性气泡不加载人物图像", plain_layout.char_image is None)
+    check("中性气泡宽度不预留人物空间",
+          plain_layout.width < friendly_layout.width,
+          "%d < %d" % (plain_layout.width, friendly_layout.width))
+
+    class Ready:
+        @staticmethod
+        def is_set():
+            return True
+
+    class ImmediateUi:
+        ready = Ready()
+
+        @staticmethod
+        def post(fn):
+            fn()
+
+    class CapturingBubbles:
+        def __init__(self):
+            self.spec = None
+
+        def show(self, spec, **_kwargs):
+            self.spec = spec
+
+    integration_cfg = copy.deepcopy(app.cfg)
+    integration_cfg.update({
+        "disable_personification": True,
+        "sound": False,
+    })
+    integration = App(root, integration_cfg)
+    integration.ui_thread = ImmediateUi()
+    integration.bubbles = CapturingBubbles()
+    integration._show(sample)
+    check("应用气泡入口传入无人物布局",
+          integration.bubbles.spec.get("show_character") is False
+          and integration.bubbles.spec.get("character_path") is None)
+    integration_text = integration.bubbles.spec.get("title", "")
+    check("应用气泡入口使用中性标题",
+          integration_text == "发现新文件", integration_text)
 
     picker = FolderPicker(
         app, os.path.join(desktop, "扫描件.pdf"), 100, "桌面", "office")

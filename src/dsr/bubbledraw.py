@@ -167,6 +167,7 @@ class Layout:
         self.height = 0
         self.char_pos = (0, 0)
         self.char_size = (0, 0)
+        self.show_character = True
         self.bubble = (0, 0, 0, 0)     # x0,y0,x1,y1
         self.tail_y = 0
         self.flip = False              # True = 人物在右、气泡在左
@@ -198,6 +199,7 @@ def build_layout(spec, scale=1.0):
     body = [b for b in (spec.get("body") or [])]
     hint = spec.get("hint", "") or ""
     buttons = list(spec.get("buttons") or [])
+    show_character = bool(spec.get("show_character", True))
 
     # 度量用的临时画布
     probe = ImageDraw.Draw(Image.new("RGB", (8, 8)))
@@ -270,28 +272,39 @@ def build_layout(spec, scale=1.0):
     bubble_h = max(bubble_h, int(120 * s))
 
     char_box = int(CHAR_BOX * s)
-    char_img = load_character(spec.get("character_path"), char_box)
-    cw, ch = char_img.size
+    char_img = (load_character(spec.get("character_path"), char_box)
+                if show_character else None)
+    cw, ch = char_img.size if char_img is not None else (0, 0)
 
-    total_w = int(PAD * s * 2 + cw + GAP * s + bubble_w)
-    total_h = int(PAD * s * 2 + max(ch, bubble_h))
+    if show_character:
+        total_w = int(PAD * s * 2 + cw + GAP * s + bubble_w)
+        total_h = int(PAD * s * 2 + max(ch, bubble_h))
+    else:
+        total_w = int(PAD * s * 2 + bubble_w)
+        total_h = int(PAD * s * 2 + bubble_h)
 
     lay = Layout()
     lay.width, lay.height = total_w, total_h
     lay.accent = accent
     lay.title = title
     lay.char_image = char_img
+    lay.show_character = show_character
     lay.flip = flip
     lay.closable = bool(spec.get("closable", True))
 
     char_y = int(PAD * s)
-    if flip:
+    if not show_character:
+        bubble_x = int(PAD * s)
+        bubble_y = int(PAD * s)
+        char_x = 0
+    elif flip:
         bubble_x = int(PAD * s)
         char_x = total_w - int(PAD * s) - cw
     else:
         char_x = int(PAD * s)
         bubble_x = int(PAD * s) + cw + int(GAP * s)
-    bubble_y = int(PAD * s) + max(0, int((ch - bubble_h) * 0.22))
+    if show_character:
+        bubble_y = int(PAD * s) + max(0, int((ch - bubble_h) * 0.22))
     if bubble_y + bubble_h > total_h - int(PAD * s):
         bubble_y = total_h - int(PAD * s) - bubble_h
 
@@ -388,11 +401,14 @@ def render(lay, hover_id=None, pressed_id=None):
     ty = lay.tail_y
     tw = int(TAIL_W * s)
     th = int(TAIL_H * s)
-    if lay.flip:
-        pts = [(bx1, ty - th // 2), (bx1, ty + th // 2), (bx1 + tw, ty)]
-    else:
-        pts = [(bx0, ty - th // 2), (bx0, ty + th // 2), (bx0 - tw, ty)]
-    d.polygon([(p[0] * k, p[1] * k) for p in pts], fill=(255, 255, 255, 255))
+    if lay.show_character:
+        if lay.flip:
+            pts = [(bx1, ty - th // 2), (bx1, ty + th // 2), (bx1 + tw, ty)]
+        else:
+            pts = [(bx0, ty - th // 2), (bx0, ty + th // 2),
+                   (bx0 - tw, ty)]
+        d.polygon([(p[0] * k, p[1] * k) for p in pts],
+                  fill=(255, 255, 255, 255))
 
     # ---- 气泡本体
     border = (226, 232, 240, 255)

@@ -166,10 +166,13 @@ class MainWindow:
         cfg = app.cfg
         paused = bool(cfg.get("paused"))
         watch_dl = bool(cfg.get("watch_downloads"))
+        remind_text = ("新文件会显示归档提示"
+                       if cfg.get("disable_personification")
+                       else "新文件会弹出人物提示")
         self.lbl_status.configure(
             text=("已暂停提醒 · 单击「继续提醒」恢复" if paused
-                  else "正在后台监视桌面%s · 新文件会弹出人物提示"
-                       % ("和下载文件夹" if watch_dl else "")))
+                  else "正在后台监视桌面%s · %s"
+                       % ("和下载文件夹" if watch_dl else "", remind_text)))
         self.lbl_desktop.configure(
             text=short_path(cfg.get("desktop_path") or "-", 34))
         if watch_dl:
@@ -243,12 +246,20 @@ class MainWindow:
             self.app.open_subject_folder(name)
 
     def _about(self):
+        if self.app.cfg.get("disable_personification"):
+            reminder_text = (
+                "把 U 盘里的文件复制到桌面时，将以简洁通知提示归档到"
+                "对应的科目文件夹，并支持一键移动。")
+        else:
+            reminder_text = (
+                "把 U 盘里的文件复制到桌面时，将以人物对话气泡提示归档到"
+                "对应的科目文件夹，并支持一键移动。")
         messagebox.showinfo(
             paths.APP_NAME,
-            "版本 %s\n\n把 U 盘里的文件复制到桌面时，我会用人物对话气泡提醒您\n"
-            "把它放进对应的科目文件夹，还可以一键帮您移过去。\n\n"
+            "版本 %s\n\n%s\n\n"
             "开启「同时监视下载文件夹」后，下载完成的文件也会这样提醒。\n\n"
-            "配置文件：%s" % (paths.APP_VERSION, paths.appdata_dir()),
+            "配置文件：%s" % (paths.APP_VERSION, reminder_text,
+                              paths.appdata_dir()),
             parent=self.win)
 
     def on_close(self):

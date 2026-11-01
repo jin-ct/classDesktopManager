@@ -28,6 +28,51 @@ from .uithread import UiThread
 
 CORNERS = {"br": "右下角", "bl": "左下角", "tr": "右上角", "tl": "左上角"}
 
+PLAIN_COPY = {
+    "老师好呀，发现一个新文件": "发现新文件",
+    "老师好呀，这个文件放哪儿呢": "文件尚未分类",
+    "老师，这个文件放在哪儿呢？": "请选择归档文件夹",
+    "我没认出它属于哪一科，帮我选一个文件夹吧":
+        "未识别文件所属科目，请选择目标文件夹",
+    "把 U 盘里的文件复制到桌面，或下载新文件，我会立刻提醒您":
+        "将 U 盘文件复制到桌面或下载新文件后，将显示归档提醒",
+    "需要我一次性把它们放进对应科目文件夹吗":
+        "可将已识别的文件放入建议的科目文件夹",
+    "认不出的文件需要您帮我选一下文件夹":
+        "未识别的文件需要指定目标文件夹",
+    "咦，文件不见了": "文件已不存在",
+    "没能移过去": "文件移动失败",
+    "搞定啦！": "归档完成",
+    "现在是暂停状态哦": "提醒已暂停",
+    "文件夹很整洁": "未发现待归档文件",
+    "老师您好，我是提醒小助手": "文件归档提醒",
+    "以后您把 U 盘里的文件复制到桌面，":
+        "将 U 盘中的文件复制到桌面，",
+    "我就会跳出来提醒您归档到对应的科目文件夹。":
+        "新文件出现时会提示归档到对应的科目文件夹。",
+    "知道啦": "关闭",
+    "知道了": "关闭",
+    "好的": "关闭",
+    "好": "关闭",
+}
+
+
+def plain_spec(spec):
+    """Return a flat-toned copy of a bubble spec without first-person copy."""
+    out = dict(spec)
+    for key in ("title", "hint"):
+        if key in out:
+            out[key] = PLAIN_COPY.get(out[key], out[key])
+    if "body" in out:
+        out["body"] = [PLAIN_COPY.get(text, text)
+                       for text in (out.get("body") or [])]
+    if "buttons" in out:
+        out["buttons"] = [dict(button, text=PLAIN_COPY.get(
+            button.get("text", ""), button.get("text", "")))
+                          for button in (out.get("buttons") or [])]
+    out["show_character"] = False
+    return out
+
 
 def _log(msg):
     try:
@@ -448,10 +493,12 @@ class App:
         if not self.bubbles:
             return
         corner = self.cfg.get("corner", "br")
-        spec = dict(spec)
+        plain = bool(self.cfg.get("disable_personification"))
+        spec = plain_spec(spec) if plain else dict(spec)
         spec.setdefault("accent", "#2F855A")
-        spec["character_path"] = self._character_path()
-        spec["flip"] = corner in ("bl", "tl")
+        spec["show_character"] = not plain
+        spec["character_path"] = None if plain else self._character_path()
+        spec["flip"] = False if plain else corner in ("bl", "tl")
         dur = float(duration if duration is not None
                     else (self.cfg.get("duration") or 14))
         self._play_sound()

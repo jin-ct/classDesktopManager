@@ -52,10 +52,12 @@ class Card(tk.Frame):
     def __init__(self, master, title=None, **kw):
         super().__init__(master, bg=CARD, highlightthickness=1,
                          highlightbackground=BORDER, **kw)
+        self.title_label = None
         if title:
-            tk.Label(self, text=title, bg=CARD, fg=MUTED,
-                     font=_font(9, True)).pack(anchor="w", padx=px(14),
-                                               pady=(px(10), px(4)))
+            self.title_label = tk.Label(
+                self, text=title, bg=CARD, fg=MUTED, font=_font(9, True))
+            self.title_label.pack(anchor="w", padx=px(14),
+                                  pady=(px(10), px(4)))
 
 
 class PageHeader(tk.Frame):

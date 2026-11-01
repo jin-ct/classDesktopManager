@@ -73,7 +73,7 @@ class FolderPicker:
     def _build(self):
         PageHeader(
             self.win, "这个文件放在哪儿呢？",
-            "选好文件夹后我会把文件移过去，并记住这次选择",
+            "选好文件夹后将移动文件，并记住本次选择",
             color=WARN, subtitle_color="#FDF0D5", title_size=14, height=70)
 
         wrap = tk.Frame(self.win, bg=BG)

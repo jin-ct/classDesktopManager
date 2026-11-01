@@ -40,6 +40,8 @@ def main():
         "duration": 60,
         "corner": "br",
         "character": os.environ.get("DSR_CHAR") or "teacher_f",
+        "disable_personification": (
+            scene == "plain" or os.environ.get("DSR_PLAIN") == "1"),
     })
     # 用固定的科目集合，保证测试可复现（不受真实桌面影响）
     cfg["subjects"] = [config.normalize_subject(n)
@@ -54,7 +56,7 @@ def main():
     app._char_rot = int(os.environ.get("DSR_CHAR_ROT", "0"))
     app.start()
 
-    if scene == "bubble":
+    if scene in ("bubble", "plain"):
         def make():
             with open(os.path.join(FAKE, "第三单元数学测试卷.docx"), "wb") as f:
                 f.write(b"x" * 2048)

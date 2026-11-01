@@ -115,6 +115,7 @@ DEFAULTS = {
     "close_to_tray": True,
     "sound": True,
     "character": "teacher_f",
+    "disable_personification": False,  # 隐藏人物并使用中性提示文案
     "corner": "br",              # br / bl / tr / tl
     "duration": 14,              # 气泡停留秒数
     "detect_mode": "smart",      # usb / smart / all

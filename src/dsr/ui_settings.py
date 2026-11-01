@@ -93,6 +93,8 @@ class SettingsWindow:
             "v_duration": ("duration", 14),
             "v_ask": ("ask_unknown", True),
             "v_force": ("force_archive", False),
+            "v_disable_personification": (
+                "disable_personification", False),
             "v_downloads": ("watch_downloads", False),
             "v_lesson": ("classisland_enabled", False),
             "v_lesson_auto": ("classisland_auto", False),
@@ -107,6 +109,7 @@ class SettingsWindow:
         self._refresh_ci_label()
         self._refresh_dl_label()
         self._reload_subjects()
+        self._update_personification_ui()
 
     # ------------------------------------------------------------ 构建
     def _build(self):
@@ -131,6 +134,7 @@ class SettingsWindow:
         self.v_duration = tk.IntVar(value=int(self.cfg.get("duration") or 14))
         self.v_ask = self._var("ask_unknown")
         self.v_force = self._var("force_archive")
+        self.v_disable_personification = self._var("disable_personification")
         self.v_kinds = {}
         _cur_kinds = config.auto_kinds(self.cfg)
         for _k, _label in config.AUTO_KIND_CHOICES:
@@ -148,6 +152,15 @@ class SettingsWindow:
         tk.Label(c1,
                  text="开启后归档提醒不会自动消失，必须选一个科目文件夹；"
                       "关闭后恢复「稍后处理」与关闭键。",
+                 bg=CARD, fg=MUTED, font=_font(8), anchor="w", justify="left",
+                 wraplength=px(540)).pack(anchor="w", padx=px(14),
+                                           pady=(0, px(6)))
+                                           
+        self._check(c1, "禁用拟人化（隐藏人物图像，并使用中性提示文字）",
+                    self.v_disable_personification)
+        tk.Label(c1,
+                 text="开启后使用简洁通知样式，不显示人物立绘、对话尾巴或"
+                      "第一人称表达。「提示人物」选择区会暂时隐藏，关闭后恢复。",
                  bg=CARD, fg=MUTED, font=_font(8), anchor="w", justify="left",
                  wraplength=px(540)).pack(anchor="w", padx=px(14),
                                            pady=(0, px(6)))
@@ -242,18 +255,23 @@ class SettingsWindow:
 
         # ---- 关注哪些文件
         c3 = self._card(wrap, "关注哪些文件")
-        tk.Label(c3, text="快捷方式（.lnk / .url）和临时文件永远不会打扰您。",
+        tk.Label(c3, text="快捷方式（.lnk / .url）和临时文件永远不会提醒。",
                  bg=CARD, fg=MUTED, font=_font(8), anchor="w").pack(
             anchor="w", padx=px(14), pady=(0, px(4)))
         for kind, label in config.AUTO_KIND_CHOICES:
             self._check(c3, label, self.v_kinds[kind])
-        self._check(c3, "认不出科目时，弹气泡问我该放进哪个文件夹",
+        self._check(c3, "认不出科目时，弹窗提示选择目标文件夹",
                     self.v_ask)
         tk.Frame(c3, bg=CARD, height=px(6)).pack()
 
         c4 = self._card(wrap, "提示人物")
+        self.char_card = c4
         box = tk.Frame(c4, bg=CARD)
         box.pack(fill="x", padx=px(14), pady=(px(2), px(8)))
+        self.char_box = box
+        self.char_disabled_note = tk.Label(
+            c4, text="已使用简洁中性通知，人物立绘和对话尾巴不会显示。",
+            bg=CARD, fg=MUTED, font=_font(9), anchor="w")
         imgs = self._load_char_thumbs()
         for cid, name, path in paths.builtin_characters():
             cell = tk.Frame(box, bg=CARD)
@@ -267,16 +285,21 @@ class SettingsWindow:
                 lbl = tk.Label(cell, text="(无预览)", bg=CARD, fg=MUTED,
                                font=_font(8), width=10, height=5)
             lbl.pack()
-            tk.Radiobutton(cell, text=name, value=cid,
-                           variable=self.v_character, bg=CARD, fg=TEXT,
-                           font=_font(9), activebackground=CARD,
-                           selectcolor="#FFFFFF", highlightthickness=0,
-                           cursor="hand2").pack()
-            lbl.bind("<Button-1>", lambda e, c=cid: self.v_character.set(c))
-        FlatButton(c4, "预览气泡效果", self._preview, "ghost").pack(
+            radio = tk.Radiobutton(
+                cell, text=name, value=cid, variable=self.v_character,
+                bg=CARD, fg=TEXT, font=_font(9), activebackground=CARD,
+                selectcolor="#FFFFFF", highlightthickness=0,
+                cursor="hand2")
+            radio.pack()
+            lbl.bind("<Button-1>", lambda e, c=cid:
+                     self._select_character(c))
+        self.char_preview_button = FlatButton(
+            c4, "预览气泡效果", self._preview, "ghost")
+        self.char_preview_button.pack(
             anchor="w", padx=px(14), pady=(0, px(10)))
 
         c5 = self._card(wrap, "科目文件夹（桌面上的子文件夹）")
+        self.subjects_card = c5
         holder = tk.Frame(c5, bg=CARD)
         holder.pack(fill="both", expand=True, padx=px(14), pady=(px(2), px(6)))
         self.lst = tk.Listbox(holder, bg=SOFT, fg=TEXT, font=_font(10),
@@ -305,6 +328,9 @@ class SettingsWindow:
         FlatButton(foot, "恢复默认", self._reset).pack(side="left")
 
         self._reload_subjects()
+        self.v_disable_personification.trace_add(
+            "write", lambda *_args: self._update_personification_ui())
+        self._update_personification_ui()
 
     def _card(self, parent, title):
         outer = Card(parent, title)
@@ -365,6 +391,33 @@ class SettingsWindow:
         if not self.v_lesson.get():
             text = "已关闭（开启后才会读取课程）"
         self.lbl_ci.configure(text=text)
+
+    def _select_character(self, cid):
+        if self.v_disable_personification.get():
+            return
+        self.v_character.set(cid)
+
+    def _update_personification_ui(self):
+        box = getattr(self, "char_box", None)
+        if box is None:
+            return
+        if self.v_disable_personification.get():
+            if self.char_card.title_label is not None:
+                self.char_card.title_label.configure(text="提示样式")
+            if box.winfo_manager():
+                box.pack_forget()
+            if not self.char_disabled_note.winfo_manager():
+                self.char_disabled_note.pack(
+                    anchor="w", padx=px(14), pady=(px(2), px(8)),
+                    before=self.char_preview_button)
+        else:
+            if self.char_card.title_label is not None:
+                self.char_card.title_label.configure(text="提示人物")
+            if self.char_disabled_note.winfo_manager():
+                self.char_disabled_note.pack_forget()
+            if not box.winfo_manager():
+                box.pack(fill="x", padx=px(14), pady=(px(2), px(8)),
+                         before=self.char_preview_button)
 
     def _load_char_thumbs(self):
         out = {}
@@ -506,13 +559,18 @@ class SettingsWindow:
             "closable": closable,
             "accent": "#2F855A",
         }
-        old = (self.app.cfg.get("character"), self.app.cfg.get("corner"))
+        old = (self.app.cfg.get("character"), self.app.cfg.get("corner"),
+               self.app.cfg.get("disable_personification"))
         self.app.cfg["character"] = cid
         self.app.cfg["corner"] = self.v_corner.get()
+        self.app.cfg["disable_personification"] = bool(
+            self.v_disable_personification.get())
         # Preview uses a finite lifetime even in force mode so it cannot trap
         # the settings window while the user is experimenting.
         self.app._show(spec, duration=max(8, int(self.v_duration.get())))
-        self.app.cfg["character"], self.app.cfg["corner"] = old[0], old[1]
+        self.app.cfg["character"] = old[0]
+        self.app.cfg["corner"] = old[1]
+        self.app.cfg["disable_personification"] = old[2]
 
     def _reset(self):
         if not messagebox.askyesno("恢复默认", "确定把所有设置恢复为默认值吗？",
@@ -534,6 +592,7 @@ class SettingsWindow:
         self.v_paused.set(False)
         self.v_ask.set(True)
         self.v_force.set(False)
+        self.v_disable_personification.set(False)
         self.v_downloads.set(False)
         self.cfg["downloads_path"] = ""
         self.v_lesson.set(False)
@@ -543,6 +602,7 @@ class SettingsWindow:
         for k, _l in config.AUTO_KIND_CHOICES:
             self.v_kinds[k].set(k in config.DEFAULTS["auto_kinds"])
         self._reload_subjects()
+        self._update_personification_ui()
 
     def save(self):
         cfg = self.app.cfg
@@ -559,6 +619,8 @@ class SettingsWindow:
         cfg["paused"] = bool(self.v_paused.get())
         cfg["ask_unknown"] = bool(self.v_ask.get())
         cfg["force_archive"] = bool(self.v_force.get())
+        cfg["disable_personification"] = bool(
+            self.v_disable_personification.get())
         kinds = [k for k, _l in config.AUTO_KIND_CHOICES
                  if self.v_kinds[k].get()]
         cfg["auto_kinds"] = kinds
@@ -577,8 +639,10 @@ class SettingsWindow:
             "title": "设置已保存",
             "body": ["开机自启动：%s" % ("已开启" if cfg["autostart"] else "已关闭"),
                      "下载文件夹监视：%s" % ("已开启" if cfg["watch_downloads"] else "已关闭"),
-                     "提示人物：%s" % paths.CHARACTER_NAMES.get(
-                         cfg["character"], cfg["character"])],
+                     ("提示方式：无人物中性提示"
+                      if cfg["disable_personification"] else
+                      "提示人物：%s" % paths.CHARACTER_NAMES.get(
+                          cfg["character"], cfg["character"]))],
             "hint": "随时可以在托盘菜单里重新打开设置",
             "buttons": [{"id": "dismiss", "text": "好的", "kind": "primary"}],
             "accent": "#2B6CB0",
