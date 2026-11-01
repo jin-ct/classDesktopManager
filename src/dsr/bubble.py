@@ -18,6 +18,17 @@ from . import bubbledraw, winapi
 user32 = winapi.user32
 gdi32 = winapi.gdi32
 
+gdi32.CreateSolidBrush.argtypes = [ctypes.wintypes.DWORD]
+gdi32.CreateSolidBrush.restype = ctypes.wintypes.HBRUSH
+user32.FillRect.argtypes = [
+    ctypes.wintypes.HDC, ctypes.POINTER(winapi.RECT),
+    ctypes.wintypes.HBRUSH]
+user32.FillRect.restype = ctypes.c_int
+user32.SetLayeredWindowAttributes.argtypes = [
+    ctypes.wintypes.HWND, ctypes.wintypes.DWORD,
+    ctypes.c_ubyte, ctypes.wintypes.DWORD]
+user32.SetLayeredWindowAttributes.restype = ctypes.wintypes.BOOL
+
 # 触摸 API（老系统上可能没有，取不到就退化成纯鼠标）
 _touch_api = {}
 try:
@@ -40,6 +51,10 @@ _CLASS = "DsrBubbleWnd"
 _atom = None
 _wndproc_ref = None
 _windows = {}
+_OVERLAY_CLASS = "DsrReminderOverlay"
+_overlay_atom = None
+_overlay_wndproc_ref = None
+_overlay_brush = None
 
 TIMER_ANIM = 1
 TIMER_LIFE = 2
@@ -118,6 +133,44 @@ def ensure_class():
     return _atom
 
 
+def ensure_overlay_class():
+    global _overlay_atom, _overlay_wndproc_ref, _overlay_brush
+    if _overlay_atom:
+        return _overlay_atom
+    hinst = winapi.kernel32.GetModuleHandleW(None)
+    _overlay_wndproc_ref = winapi.WNDPROC(_overlay_wndproc)
+    _overlay_brush = winapi.gdi32.CreateSolidBrush(0)
+    wc = winapi.WNDCLASSEXW()
+    wc.cbSize = ctypes.sizeof(winapi.WNDCLASSEXW)
+    wc.style = 0
+    wc.lpfnWndProc = _overlay_wndproc_ref
+    wc.cbClsExtra = 0
+    wc.cbWndExtra = 0
+    wc.hInstance = hinst
+    wc.hIcon = None
+    wc.hCursor = user32.LoadCursorW(None, ctypes.c_void_p(winapi.IDC_ARROW_))
+    wc.hbrBackground = _overlay_brush
+    wc.lpszMenuName = None
+    wc.lpszClassName = _OVERLAY_CLASS
+    wc.hIconSm = None
+    _overlay_atom = user32.RegisterClassExW(ctypes.byref(wc))
+    return _overlay_atom
+
+
+def _overlay_wndproc(hwnd, msg, wparam, lparam):
+    if msg == winapi.WM_ERASEBKGND:
+        hdc = user32.GetDC(hwnd)
+        if hdc:
+            try:
+                rect = winapi.RECT()
+                user32.GetClientRect(hwnd, ctypes.byref(rect))
+                user32.FillRect(hdc, ctypes.byref(rect), _overlay_brush)
+            finally:
+                user32.ReleaseDC(hwnd, hdc)
+        return 1
+    return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+
 def _wndproc(hwnd, msg, wparam, lparam):
     win = _windows.get(int(hwnd or 0))
     if win is None:
@@ -126,6 +179,46 @@ def _wndproc(hwnd, msg, wparam, lparam):
         return win.on_message(msg, wparam, lparam)
     except Exception:
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+
+# ------------------------------------------------------------------ 遮罩
+class OverlayWindow:
+    """A dim, non-activating full-work-area layer behind a centered bubble."""
+
+    def __init__(self, alpha=112):
+        self.hwnd = None
+        self.alpha = max(0, min(255, int(alpha)))
+
+    def create(self):
+        ensure_overlay_class()
+        left, top, right, bottom = winapi.monitor_work_area()
+        hinst = winapi.kernel32.GetModuleHandleW(None)
+        style = (winapi.WS_EX_LAYERED | winapi.WS_EX_TOPMOST |
+                 winapi.WS_EX_TOOLWINDOW | winapi.WS_EX_NOACTIVATE)
+        self.hwnd = user32.CreateWindowExW(
+            style, _OVERLAY_CLASS, "归档强提醒遮罩", winapi.WS_POPUP,
+            left, top, max(1, right - left), max(1, bottom - top),
+            None, None, hinst, None)
+        if not self.hwnd:
+            raise OSError("创建提醒遮罩失败")
+        try:
+            user32.SetLayeredWindowAttributes(
+                self.hwnd, 0, self.alpha, 0x00000002)
+        except Exception:
+            pass
+        user32.ShowWindow(self.hwnd, winapi.SW_SHOWNOACTIVATE)
+        user32.InvalidateRect(self.hwnd, None, True)
+        user32.UpdateWindow(self.hwnd)
+        user32.SetWindowPos(
+            self.hwnd, winapi.HWND_TOPMOST, left, top,
+            max(1, right - left), max(1, bottom - top),
+            winapi.SWP_NOACTIVATE | winapi.SWP_SHOWWINDOW)
+        return self
+
+    def destroy(self):
+        if self.hwnd:
+            user32.DestroyWindow(self.hwnd)
+            self.hwnd = None
 
 
 # ------------------------------------------------------------------ 窗口
@@ -173,6 +266,8 @@ class BubbleWindow:
         self._anim_t0 = time.time()
         self._remaining = self.duration
         self._dead = False
+        self.centered = False
+        self.overlay = None
 
     # -------------------------------------------------------------- 生命周期
     def create(self):
@@ -401,6 +496,18 @@ class BubbleWindow:
                 return bid
         return None
 
+    def _checkbox_at(self, cx, cy):
+        rect = self.layout.checkbox_rect
+        if not self._checkbox_lines_present(rect):
+            return False
+        slop = int(5 * self.scale)
+        return (rect[0] - slop <= cx < rect[2] + slop
+                and rect[1] - slop <= cy < rect[3] + slop)
+
+    @staticmethod
+    def _checkbox_lines_present(rect):
+        return bool(rect and rect[2] > rect[0] and rect[3] > rect[1])
+
     def _close_hit(self):
         """关闭按钮的命中矩形，触摸时至少 44 逻辑像素见方。
 
@@ -441,6 +548,8 @@ class BubbleWindow:
             return
 
         bid = self._button_at(cx, cy)
+        if bid is None and self._checkbox_at(cx, cy):
+            bid = "__checkbox"
         if bid is None and self._close_at(cx, cy):
             bid = "__close"
         if bid != self._hover:
@@ -453,6 +562,11 @@ class BubbleWindow:
         cx, cy = self._client_pt(lparam)
         if self._close_at(cx, cy):
             self.begin_close()
+            return
+        if self._checkbox_at(cx, cy):
+            self._hover = "__checkbox"
+            self._pressed = "__checkbox"
+            self.redraw()
             return
         bid = self._button_at(cx, cy)
         self._dragging = True
@@ -472,6 +586,8 @@ class BubbleWindow:
         user32.ReleaseCapture()
         self._dragging = False
         bid = self._button_at(cx, cy)
+        if bid is None and self._checkbox_at(cx, cy):
+            bid = "__checkbox"
         was = self._pressed
         self._pressed = None
         self.redraw()
@@ -513,6 +629,11 @@ class BubbleWindow:
             self._touch_pressed = "__close"
             self.begin_close()
             return
+        if self._checkbox_at(cx, cy):
+            self._touch_pressed = "__checkbox"
+            self._pressed = "__checkbox"
+            self.redraw()
+            return
         bid = self._button_at(cx, cy)
         self._touch_pressed = bid
         self._drag_org = (self.x, self.y)
@@ -543,6 +664,8 @@ class BubbleWindow:
         if was == "__close":
             return
         bid = self._button_at(cx, cy)
+        if bid is None and self._checkbox_at(cx, cy):
+            bid = "__checkbox"
         self._pressed = None
         self.redraw()
         if was and bid == was:
@@ -550,6 +673,18 @@ class BubbleWindow:
 
     # ---------------------------------------------------------------- 动作
     def fire(self, action_id):
+        if action_id == "__checkbox":
+            box = self.spec.get("checkbox")
+            if isinstance(box, dict):
+                box["checked"] = not bool(box.get("checked"))
+                self.layout = bubbledraw.build_layout(self.spec, self.scale)
+                self.redraw()
+                if self.on_action:
+                    try:
+                        self.on_action("checkbox", self)
+                    except Exception:
+                        pass
+            return
         if action_id in ("close", "dismiss"):
             self.begin_close()
             return
@@ -627,12 +762,17 @@ class BubbleManager:
         ys = {}
         # 从下往上堆叠
         cursor_y = bottom - margin
-        for win in reversed(self.windows):
+        normal = [win for win in self.windows if not win.centered]
+        for win in reversed(normal):
             cursor_y -= win.height
             ys[id(win)] = cursor_y
             cursor_y -= gap
         out = []
         for win in self.windows:
+            if win.centered:
+                out.append((win, left + max(0, (right - left - win.width) // 2),
+                            top + max(0, (bottom - top - win.height) // 2)))
+                continue
             corner = win.corner
             if corner in ("br", "tr"):
                 x = right - margin - win.width
@@ -651,21 +791,35 @@ class BubbleManager:
                 win.place(x, y)
 
     # ---- 对外
-    def show(self, spec, corner="br", duration=14.0, on_action=None):
+    def show(self, spec, corner="br", duration=14.0, on_action=None,
+             centered=False, overlay=False):
+        if overlay:
+            self.close_all()
         while len(self.windows) >= self.max_bubbles:
             old = self.windows[0]
             self.windows.remove(old)
             old.destroy()
         scale = winapi.dpi_scale_for_point()
+        shade = OverlayWindow().create() if overlay else None
         win = BubbleWindow(self, spec, scale=scale, corner=corner,
                            duration=duration, on_action=on_action,
                            on_closed=self._on_closed)
-        win.create()
+        win.centered = bool(centered or overlay)
+        win.overlay = shade
+        try:
+            win.create()
+        except Exception:
+            if shade:
+                shade.destroy()
+            raise
         self.windows.append(win)
         self._reposition()
         return win
 
     def _on_closed(self, win):
+        if win.overlay:
+            win.overlay.destroy()
+            win.overlay = None
         if win in self.windows:
             self.windows.remove(win)
         try:

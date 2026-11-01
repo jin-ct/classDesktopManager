@@ -23,7 +23,7 @@ import zipfile
 from . import paths
 
 HELPER_BUNDLE = "classisland-ipc-helper.zip"
-HELPER_VERSION = "2.1.0.1-1"
+HELPER_VERSION = "2.1.0.1-2"
 HELPER_EXE = "ClassIslandIpcHelper.exe"
 DEFAULT_STATE_MAX_AGE = 45
 
@@ -124,15 +124,8 @@ class ClassIslandIpcClient:
         data = self.raw(max_age)
         if not data:
             return None
-        subject = str(data.get("subject") or "").strip()
-        if not subject or not data.get("onClass"):
-            return None
-        return {
-            "subject": subject,
-            "state": str(data.get("state") or ""),
-            "next": str(data.get("nextSubject") or "").strip(),
-            "source": "ipc",
-        }
+        from .lesson import effective
+        return effective(data, source="ipc")
 
     def status_text(self):
         with self._lock:

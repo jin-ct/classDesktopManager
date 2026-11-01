@@ -20,6 +20,9 @@ public sealed class LessonBridgeService : IHostedService, IDisposable
     private readonly string _outputPath;
     private readonly object _writeLock = new();
     private Timer? _heartbeat;
+    private string? _lastSubject;
+    private string? _lastStart;
+    private string? _lastEnd;
 
     public LessonBridgeService(ILessonsService lessons, ILogger<LessonBridgeService> logger)
     {
@@ -75,28 +78,45 @@ public sealed class LessonBridgeService : IHostedService, IDisposable
             var subjectName = IsUsableSubject(subject) ? subject!.Name : null;
             var state = _lessons.CurrentState;
 
-            var payload = new
-            {
-                schema = SchemaVersion,
-                source = "ClassIsland",
-                trigger,
-                updated = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                state = state.ToString(),
-                onClass = state == TimeState.OnClass && _lessons.IsTimerRunning,
-                subject = subjectName,
-                nextSubject = IsUsableSubject(_lessons.NextClassSubject)
-                    ? _lessons.NextClassSubject!.Name
-                    : null,
-                lessonConfirmed = _lessons.IsLessonConfirmed,
-                classPlanEnabled = _lessons.IsClassPlanEnabled,
-                classPlanLoaded = _lessons.IsClassPlanLoaded,
-            };
-
-            var json = JsonSerializer.Serialize(payload,
-                new JsonSerializerOptions { WriteIndented = true });
-
             lock (_writeLock)
             {
+                var onClass = state == TimeState.OnClass
+                    && _lessons.IsTimerRunning;
+                var currentItem = _lessons.CurrentTimeLayoutItem;
+                var start = FormatTime(currentItem?.StartTime);
+                var end = FormatTime(currentItem?.EndTime);
+                if (onClass && subjectName != null)
+                {
+                    _lastSubject = subjectName;
+                    _lastStart = start;
+                    _lastEnd = end;
+                }
+
+                var payload = new
+                {
+                    schema = SchemaVersion,
+                    source = "ClassIsland",
+                    trigger,
+                    updated = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    state = state.ToString(),
+                    onClass,
+                    subject = subjectName,
+                    nextSubject = IsUsableSubject(_lessons.NextClassSubject)
+                        ? _lessons.NextClassSubject!.Name
+                        : null,
+                    lessonConfirmed = _lessons.IsLessonConfirmed,
+                    classPlanEnabled = _lessons.IsClassPlanEnabled,
+                    classPlanLoaded = _lessons.IsClassPlanLoaded,
+                    start,
+                    end,
+                    timeType = currentItem == null ? -1 : currentItem.TimeType,
+                    breakName = currentItem?.BreakName,
+                    lastSubject = _lastSubject,
+                    lastStart = _lastStart,
+                    lastEnd = _lastEnd,
+                };
+                var json = JsonSerializer.Serialize(payload,
+                    new JsonSerializerOptions { WriteIndented = true });
                 var tmp = _outputPath + ".tmp";
                 File.WriteAllText(tmp, json, new UTF8Encoding(false));
                 File.Move(tmp, _outputPath, true);
@@ -122,5 +142,12 @@ public sealed class LessonBridgeService : IHostedService, IDisposable
         }
 
         return name != "???" && name != "课间休息" && name != "放学";
+    }
+
+    private static string? FormatTime(TimeSpan? value)
+    {
+        return value.HasValue
+            ? value.Value.ToString(@"hh\:mm\:ss")
+            : null;
     }
 }

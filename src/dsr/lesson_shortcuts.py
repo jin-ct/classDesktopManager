@@ -1,0 +1,192 @@
+# -*- coding: utf-8 -*-
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 classDesktopManager contributors
+
+"""Temporary desktop shortcuts for files in the active lesson folder."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import threading
+
+from . import paths
+
+MAX_SHORTCUTS = 50
+_POWERSHELL = r"""
+$ErrorActionPreference = 'Stop'
+$items = ConvertFrom-Json -InputObject $env:DSR_LESSON_SHORTCUTS
+$shell = New-Object -ComObject WScript.Shell
+foreach ($item in @($items)) {
+    $shortcut = $shell.CreateShortcut([string]$item.link)
+    $shortcut.TargetPath = [string]$item.target
+    $shortcut.WorkingDirectory = [string]$item.workdir
+    $shortcut.Save()
+}
+"""
+
+
+def clamp_count(value):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        number = 5
+    return max(1, min(MAX_SHORTCUTS, number))
+
+
+class LessonShortcutManager:
+    """Owns only the .lnk files it created and can remove them exactly."""
+
+    def __init__(self, desktop, manifest_path=None, log_fn=None,
+                 runner=None):
+        self.desktop = os.path.abspath(desktop)
+        self.manifest_path = manifest_path or paths.lesson_shortcuts_path()
+        self._log = log_fn or (lambda _message: None)
+        self._runner = runner or self._run_powershell
+        self._lock = threading.RLock()
+        self._created = []
+
+    def clear_stale(self):
+        """Remove shortcuts left by a previous process."""
+        with self._lock:
+            self._created = self._read_manifest()
+            self._clear_locked()
+
+    def clear(self):
+        with self._lock:
+            self._clear_locked()
+
+    def refresh(self, subject, limit=5):
+        """Replace the current lesson's shortcuts with the newest N files."""
+        with self._lock:
+            self._clear_locked()
+            folder = os.path.join(self.desktop, str(subject or "").strip())
+            if not subject or not os.path.isdir(folder):
+                return []
+            files = []
+            try:
+                for name in os.listdir(folder):
+                    full = os.path.join(folder, name)
+                    if not os.path.isfile(full) or name.lower().endswith(".lnk"):
+                        continue
+                    try:
+                        mtime = os.stat(full).st_mtime_ns
+                    except OSError:
+                        continue
+                    files.append((mtime, name, full))
+            except OSError as exc:
+                self._log("读取课时快捷方式目录失败：%r" % (exc,))
+                return []
+
+            files.sort(key=lambda item: (-item[0], item[1].lower()))
+            selected = files[:clamp_count(limit)]
+            items = []
+            reserved = set()
+            for _mtime, name, target in selected:
+                link = self._link_path(subject, name, reserved)
+                reserved.add(os.path.normcase(link))
+                items.append({
+                    "link": link,
+                    "target": target,
+                    "workdir": folder,
+                })
+            if not items:
+                return []
+            try:
+                self._runner(items)
+            except Exception as exc:  # noqa: BLE001
+                self._log("创建课时快捷方式失败：%r" % (exc,))
+                self._created = [item for item in items
+                                 if os.path.isfile(item["link"])]
+                self._save_manifest()
+                return list(self._created)
+
+            self._created = [item for item in items
+                             if os.path.isfile(item["link"])]
+            self._save_manifest()
+            return list(self._created)
+
+    def _link_path(self, subject, filename, reserved):
+        stem = filename
+        budget = max(24, min(180, 240 - len(self.desktop) - 1))
+        if len(stem) > budget:
+            keep = budget - 1
+            stem = stem[:keep] + "…"
+        base = stem + ".lnk"
+        candidate = os.path.join(self.desktop, base)
+        index = 2
+        while os.path.exists(candidate) or os.path.normcase(candidate) in reserved:
+            suffix = " (%d).lnk" % index
+            candidate = os.path.join(
+                self.desktop, stem[:max(1, 235 - len(suffix) - len(
+                    self.desktop))] + suffix)
+            index += 1
+        return candidate
+
+    def _owned_link(self, link):
+        try:
+            parent = os.path.dirname(os.path.abspath(link))
+            return (parent == self.desktop
+                    and str(link).lower().endswith(".lnk"))
+        except Exception:
+            return False
+
+    def _clear_locked(self):
+        for item in self._created:
+            link = str(item.get("link") or "")
+            if not self._owned_link(link):
+                continue
+            try:
+                if os.path.isfile(link):
+                    os.remove(link)
+            except OSError as exc:
+                self._log("删除课时快捷方式失败：%s（%r）" % (link, exc))
+        self._created = []
+        self._save_manifest()
+
+    def _read_manifest(self):
+        try:
+            with open(self.manifest_path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if not isinstance(data, list):
+                return []
+            return [item for item in data if isinstance(item, dict)]
+        except Exception:
+            return []
+
+    def _save_manifest(self):
+        tmp = self.manifest_path + ".tmp"
+        try:
+            os.makedirs(os.path.dirname(self.manifest_path), exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(self._created, handle, ensure_ascii=False, indent=1)
+            os.replace(tmp, self.manifest_path)
+        except Exception as exc:  # noqa: BLE001
+            self._log("保存课时快捷方式清单失败：%r" % (exc,))
+
+    @staticmethod
+    def _run_powershell(items):
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        # Keep each environment block well below the Windows size limit,
+        # even when the desktop path is very long.
+        for offset in range(0, len(items), 8):
+            env = dict(os.environ)
+            env["DSR_LESSON_SHORTCUTS"] = json.dumps(
+                items[offset:offset + 8], ensure_ascii=False)
+            proc = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive",
+                 "-WindowStyle", "Hidden", "-Command", _POWERSHELL],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+                creationflags=flags,
+                env=env,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or "").strip()
+                raise RuntimeError(
+                    detail[:300] or "PowerShell 创建快捷方式失败")

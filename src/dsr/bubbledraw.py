@@ -172,6 +172,7 @@ class Layout:
         self.tail_y = 0
         self.flip = False              # True = 人物在右、气泡在左
         self.buttons = []              # [(x0,y0,x1,y1,id,kind)]
+        self.checkbox_rect = (0, 0, 0, 0)
         self.close_rect = (0, 0, 0, 0)
         self.closable = True           # False = 强制归档，不画右上角关闭键
         self.title = ""
@@ -185,6 +186,7 @@ class Layout:
         self._title_lines = []
         self._body_lines = []
         self._hint_lines = []
+        self._checkbox_lines = []
         self._btn_rows = []
         self._btn_sizes = []
         self._btn_labels = {}
@@ -199,6 +201,8 @@ def build_layout(spec, scale=1.0):
     body = [b for b in (spec.get("body") or [])]
     hint = spec.get("hint", "") or ""
     buttons = list(spec.get("buttons") or [])
+    checkbox = spec.get("checkbox")
+    checkbox = dict(checkbox) if isinstance(checkbox, dict) else None
     show_character = bool(spec.get("show_character", True))
 
     # 度量用的临时画布
@@ -219,6 +223,11 @@ def build_layout(spec, scale=1.0):
     if title_lines and body_lines and body_lines[0] == "":
         body_lines.pop(0)
     hint_lines = wrap_text(hint, f_hint, max_text, probe) if hint else []
+    checkbox_lines = []
+    if checkbox:
+        checkbox_lines = wrap_text(
+            checkbox.get("text", ""), f_body,
+            max_text - int(30 * s), probe)
 
     # 按钮宽度
     btn_sizes = []
@@ -234,6 +243,8 @@ def build_layout(spec, scale=1.0):
         natural = max(natural, _measure(probe, ln, f_body))
     for ln in hint_lines:
         natural = max(natural, _measure(probe, ln, f_hint))
+    for ln in checkbox_lines:
+        natural = max(natural, _measure(probe, ln, f_body) + int(30 * s))
     # 单行按钮不应成为宽度瓶颈（放不下就换行）
     min_w = 300 * s
     max_w = max_text + 2 * BUBBLE_PAD_X * s
@@ -264,6 +275,9 @@ def build_layout(spec, scale=1.0):
         content_h += lh_body * len(body_lines)
     if hint_lines:
         content_h += int(6 * s) + lh_hint * len(hint_lines)
+    checkbox_h = lh_body * len(checkbox_lines) if checkbox_lines else 0
+    if checkbox_lines:
+        content_h += int(12 * s) + checkbox_h
     btn_block = len(btn_rows) * int(BTN_H * s) + (len(btn_rows) - 1) * int(BTN_GAP * s) \
         if btn_rows else 0
     if btn_block:
@@ -320,6 +334,8 @@ def build_layout(spec, scale=1.0):
     lay._title_lines = title_lines
     lay._body_lines = body_lines
     lay._hint_lines = hint_lines
+    lay._checkbox_lines = checkbox_lines
+    lay.checkbox_checked = bool(checkbox.get("checked")) if checkbox else False
     lay._btn_rows = btn_rows
     lay._btn_sizes = btn_sizes
     lay._btn_labels = {b.get("id", ""): b.get("text", "") for b in buttons}
@@ -328,10 +344,12 @@ def build_layout(spec, scale=1.0):
     # 按钮矩形在这里就算好，供命中测试与绘制共用
     # （以前只在 render() 里算，导致 build_layout 的返回值少了按钮信息）
     btn_area_x1 = (bubble_x + bubble_w) - int(BUBBLE_PAD_X * s)
+    btn_area_x0 = bubble_x + int(BUBBLE_PAD_X * s)
     row_h = int(BTN_H * s)
     btn_gap_px = int(BTN_GAP * s)
     by = (bubble_y + bubble_h) - int(BUBBLE_PAD_Y * s) \
         - len(btn_rows) * row_h - max(0, len(btn_rows) - 1) * btn_gap_px
+    button_top = by
     lay.buttons = []
     for row, row_w in btn_rows:
         bx = btn_area_x1 - row_w
@@ -341,6 +359,17 @@ def build_layout(spec, scale=1.0):
                                 b.get("id", ""), b.get("kind", "ghost")))
             bx += bw + btn_gap_px
         by += row_h + btn_gap_px
+    if checkbox_lines:
+        checkbox_top = button_top
+        if btn_rows:
+            checkbox_top -= int(12 * s)
+        checkbox_top -= checkbox_h
+        lay.checkbox_rect = (
+            btn_area_x0,
+            checkbox_top,
+            btn_area_x1,
+            checkbox_top + checkbox_h,
+        )
     return lay
 
 
@@ -493,6 +522,32 @@ def render(lay, hover_id=None, pressed_id=None):
         for ln in lay._hint_lines:
             d.text((tx, cy_cursor), ln, font=lay._f_hint, fill=(148, 163, 184, 255))
             cy_cursor += lh_hint
+
+    if lay._checkbox_lines and lay.checkbox_rect[2] > lay.checkbox_rect[0]:
+        x0, y0, _x1, y1 = lay.checkbox_rect
+        side = min(int(18 * s), max(1, y1 - y0 - int(4 * s)))
+        box_y = y0 + max(0, (y1 - y0 - side) // 2)
+        checked = bool((lay.checkbox_rect and
+                        getattr(lay, "checkbox_checked", False)))
+        # Text and controls here are drawn after the supersampled canvas was
+        # reduced back to output size, so these coordinates must not use `k`.
+        box = [x0, box_y, x0 + side, box_y + side]
+        _rrect(d, box, int(4 * s),
+               fill=accent if checked else (255, 255, 255, 255),
+               outline=accent if checked else (148, 163, 184, 255),
+               width=max(1, int(1.5 * s)))
+        if checked:
+            points = [
+                (x0 + side * 0.22, box_y + side * 0.52),
+                (x0 + side * 0.43, box_y + side * 0.73),
+                (x0 + side * 0.80, box_y + side * 0.28),
+            ]
+            d.line(points, fill=(255, 255, 255, 255),
+                   width=max(1, int(2 * s)))
+        text_x = x0 + int(26 * s)
+        for index, line in enumerate(lay._checkbox_lines):
+            d.text((text_x, y0 + index * lh_body + lh_body / 2.0), line,
+                   font=lay._f_body, fill=(71, 85, 105, 255), anchor="lm")
 
     for (x0, y0, x1, y1, bid, kind) in lay.buttons:
         label = lay._btn_labels.get(bid, "")

@@ -22,11 +22,15 @@ namespace ClassIslandIpcHelper
     {
         private const int SchemaVersion = 1;
         private static readonly object EmitLock = new object();
+        private static readonly object StateLock = new object();
         private static readonly ManualResetEventSlim ExitRequested =
             new ManualResetEventSlim(false);
         private static IPublicLessonsService _lessons;
         private static Timer _heartbeat;
         private static long _sequence;
+        private static string _lastSubject;
+        private static string _lastStart;
+        private static string _lastEnd;
 
         private static int Main(string[] args)
         {
@@ -55,12 +59,12 @@ namespace ClassIslandIpcHelper
                 _lessons = client.Provider.CreateIpcProxy<IPublicLessonsService>(
                     client.PeerProxy);
 
-                client.PeerProxy.PeerConnectionBroken += (_, _) =>
+                client.PeerProxy.PeerConnectionBroken += (sender, eventArgs) =>
                 {
                     _lessons = null;
                     EmitStatus(false, "ClassIsland 连接已断开", null);
                 };
-                client.PeerProxy.PeerReconnected += (_, _) =>
+                client.PeerProxy.PeerReconnected += (sender, eventArgs) =>
                 {
                     _lessons = client.Provider.CreateIpcProxy<IPublicLessonsService>(
                         client.PeerProxy);
@@ -98,10 +102,11 @@ namespace ClassIslandIpcHelper
         {
             for (var i = 0; i < args.Length - 1; i++)
             {
+                int pid;
                 if (string.Equals(args[i], "--parent-pid",
                         StringComparison.OrdinalIgnoreCase)
                     && int.TryParse(args[i + 1], NumberStyles.Integer,
-                        CultureInfo.InvariantCulture, out var pid))
+                        CultureInfo.InvariantCulture, out pid))
                 {
                     return pid;
                 }
@@ -152,32 +157,59 @@ namespace ClassIslandIpcHelper
                 var nextSubject = lessons.NextClassSubject;
                 var state = lessons.CurrentState;
                 var item = lessons.CurrentTimeLayoutItem;
+                var isOnClass = state == TimeState.OnClass
+                    && lessons.IsTimerRunning;
+                var subjectName = IsUsableSubject(subject)
+                    ? subject.Name.Trim()
+                    : null;
+                var start = FormatTime(item == null
+                    ? (TimeSpan?)null
+                    : item.StartTime);
+                var end = FormatTime(item == null
+                    ? (TimeSpan?)null
+                    : item.EndTime);
+                string lastSubject;
+                string lastStart;
+                string lastEnd;
+                lock (StateLock)
+                {
+                    if (isOnClass && IsUsableSubject(subject))
+                    {
+                        _lastSubject = subjectName;
+                        _lastStart = start;
+                        _lastEnd = end;
+                    }
+
+                    lastSubject = _lastSubject;
+                    lastStart = _lastStart;
+                    lastEnd = _lastEnd;
+                }
 
                 var payload = new Dictionary<string, object>
                 {
-                    ["schema"] = SchemaVersion,
-                    ["type"] = "state",
-                    ["source"] = "ClassIsland.IPC",
-                    ["trigger"] = trigger,
-                    ["seq"] = Interlocked.Increment(ref _sequence),
-                    ["updated"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                    ["state"] = state.ToString(),
-                    ["onClass"] = state == TimeState.OnClass
-                        && lessons.IsTimerRunning,
-                    ["subject"] = IsUsableSubject(subject)
-                        ? subject.Name
-                        : null,
-                    ["nextSubject"] = IsUsableSubject(nextSubject)
-                        ? nextSubject.Name
-                        : null,
-                    ["lessonConfirmed"] = lessons.IsLessonConfirmed,
-                    ["classPlanEnabled"] = lessons.IsClassPlanEnabled,
-                    ["classPlanLoaded"] = lessons.IsClassPlanLoaded,
-                    ["timerRunning"] = lessons.IsTimerRunning,
-                    ["start"] = FormatTime(item == null ? null : item.StartTime),
-                    ["end"] = FormatTime(item == null ? null : item.EndTime),
-                    ["timeType"] = item == null ? -1 : item.TimeType,
-                    ["breakName"] = item == null ? null : item.BreakName
+                    { "schema", SchemaVersion },
+                    { "type", "state" },
+                    { "source", "ClassIsland.IPC" },
+                    { "trigger", trigger },
+                    { "seq", Interlocked.Increment(ref _sequence) },
+                    { "updated", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() },
+                    { "state", state.ToString() },
+                    { "onClass", isOnClass },
+                    { "subject", subjectName },
+                    { "nextSubject", IsUsableSubject(nextSubject)
+                        ? nextSubject.Name.Trim()
+                        : null },
+                    { "lessonConfirmed", lessons.IsLessonConfirmed },
+                    { "classPlanEnabled", lessons.IsClassPlanEnabled },
+                    { "classPlanLoaded", lessons.IsClassPlanLoaded },
+                    { "timerRunning", lessons.IsTimerRunning },
+                    { "start", start },
+                    { "end", end },
+                    { "timeType", item == null ? -1 : item.TimeType },
+                    { "breakName", item == null ? null : item.BreakName },
+                    { "lastSubject", lastSubject },
+                    { "lastStart", lastStart },
+                    { "lastEnd", lastEnd }
                 };
 
                 Emit(payload);
@@ -214,14 +246,14 @@ namespace ClassIslandIpcHelper
         {
             Emit(new Dictionary<string, object>
             {
-                ["schema"] = SchemaVersion,
-                ["type"] = "status",
-                ["source"] = "ClassIsland.IPC",
-                ["seq"] = Interlocked.Increment(ref _sequence),
-                ["updated"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                ["connected"] = connected,
-                ["detail"] = detail,
-                ["error"] = error
+                { "schema", SchemaVersion },
+                { "type", "status" },
+                { "source", "ClassIsland.IPC" },
+                { "seq", Interlocked.Increment(ref _sequence) },
+                { "updated", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() },
+                { "connected", connected },
+                { "detail", detail },
+                { "error", error }
             });
         }
 

@@ -47,10 +47,13 @@ def main():
     check("helper 压缩包已内置", os.path.isfile(bundle), bundle)
     with zipfile.ZipFile(bundle) as archive:
         names = set(archive.namelist())
+        helper_bytes = archive.read("ClassIslandIpcHelper.exe")
     check("helper 可执行文件在压缩包内",
           "ClassIslandIpcHelper.exe" in names)
     check("官方 IPC 程序集在压缩包内",
           "ClassIsland.Shared.IPC.dll" in names)
+    check("helper 包含课间上下文缓存",
+          "lastSubject".encode("utf-16le") in helper_bytes)
 
     old_snapshot_path = lesson.snapshot_path
     try:

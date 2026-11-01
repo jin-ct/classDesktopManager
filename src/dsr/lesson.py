@@ -14,12 +14,14 @@ from __future__ import annotations
 import json
 import os
 import time
+from datetime import datetime
 
 from . import paths
 
 SNAPSHOT_NAME = "classisland.json"
 SCHEMA = 1
 DEFAULT_MAX_AGE = 60  # 秒；超过这个时间没更新就当作 ClassIsland 已退出
+AFTER_SCHOOL_GRACE = 5 * 60
 
 
 def snapshot_path():
@@ -46,27 +48,110 @@ def read_raw(max_age=DEFAULT_MAX_AGE):
 
 
 def current(max_age=DEFAULT_MAX_AGE, cfg=None, ipc=None):
-    """当前正在上的课。
+    """当前有效的归档科目。
 
-    返回 ``{"subject": "数学", "state": "OnClass", "next": "语文"}``；
-    不在上课、没有科目或快照过期时返回 None。
+    除正在上的课之外，课间前半段沿用上一节，后半段切换到下一节；
+    放学后的前 5 分钟仍沿用最后一节。返回::
+
+        {"subject": "数学", "state": "OnClass", "next": "语文", ...}
+
+    不在有效时段、没有科目或快照过期时返回 None。
     """
     data, source = _select_raw(max_age, cfg, ipc)
     if not data:
         return None
-    subject = str(data.get("subject") or "").strip()
-    if not subject or not data.get("onClass"):
+    return effective(data, source=source)
+
+
+def effective(data, source=None, now=None):
+    """把原始 ClassIsland 状态映射为当前应使用的科目和时段。"""
+    if not isinstance(data, dict):
         return None
+    subject = str(data.get("subject") or "").strip()
+    state = str(data.get("state") or "")
+    state_key = state.lower().replace("_", "").replace(" ", "")
+    next_subject = str(data.get("nextSubject") or "").strip()
+    last_subject = str(data.get("lastSubject") or "").strip()
+    start = str(data.get("start") or "").strip()
+    end = str(data.get("end") or "").strip()
+    now_seconds = _local_seconds(now)
+    effective_subject = None
+    segment = ""
+
+    if data.get("onClass"):
+        effective_subject = subject
+        segment = "class"
+    elif "break" in state_key:
+        start_s = _clock_seconds(start)
+        end_s = _clock_seconds(end)
+        if start_s is not None and end_s is not None and end_s >= start_s:
+            midpoint = (start_s + end_s) / 2.0
+            if now_seconds < midpoint:
+                effective_subject = last_subject or subject
+                segment = "break_previous"
+            else:
+                effective_subject = next_subject
+                segment = "break_next"
+    elif "afterschool" in state_key:
+        last_end = _clock_seconds(str(data.get("lastEnd") or "").strip())
+        if last_end is not None and now_seconds <= last_end + AFTER_SCHOOL_GRACE:
+            effective_subject = last_subject or subject
+            segment = "after_school"
+
+    if not effective_subject:
+        return None
+    period_start = start
+    period_end = end
+    if segment == "break_previous":
+        period_start = str(data.get("lastStart") or start)
+        period_end = str(data.get("lastEnd") or "")
+    elif segment in ("break_next", "after_school"):
+        period_start = start if segment == "break_next" else str(
+            data.get("lastStart") or "")
+        period_end = end if segment == "break_next" else str(
+            data.get("lastEnd") or "")
     return {
-        "subject": subject,
-        "state": str(data.get("state") or ""),
-        "next": str(data.get("nextSubject") or "").strip(),
-        "start": str(data.get("start") or ""),
-        "end": str(data.get("end") or ""),
+        "subject": effective_subject,
+        "state": state,
+        "next": next_subject,
+        "start": period_start,
+        "end": period_end,
         "timeType": data.get("timeType"),
         "trigger": str(data.get("trigger") or ""),
         "source": source,
+        "segment": segment,
+        "last": last_subject,
+        "window": _window_key(effective_subject, segment, period_start,
+                              period_end),
     }
+
+
+def _local_seconds(now=None):
+    dt = datetime.fromtimestamp(time.time() if now is None else float(now))
+    return dt.hour * 3600 + dt.minute * 60 + dt.second
+
+
+def _clock_seconds(value):
+    """解析 ClassIsland 的 HH:mm:ss；也兼容 HH:mm。"""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parts = [int(part) for part in text.split(":")]
+        if len(parts) == 2:
+            parts.append(0)
+        if len(parts) != 3:
+            return None
+        h, m, s = parts
+        if not (0 <= h <= 24 and 0 <= m < 60 and 0 <= s < 60):
+            return None
+        return h * 3600 + m * 60 + s
+    except (TypeError, ValueError):
+        return None
+
+
+def _window_key(subject, segment, start, end):
+    return "%s|%s|%s|%s" % (subject or "", segment or "", start or "", end or "")
 
 
 def describe(max_age=DEFAULT_MAX_AGE, cfg=None, ipc=None):
@@ -111,6 +196,16 @@ def _describe_data(data, prefix=""):
     start = str(data.get("start") or "").strip()
     end = str(data.get("end") or "").strip()
     period = ("，%s–%s" % (start or "?", end or "?")) if (start or end) else ""
+    active = effective(data, source=prefix)
+    if active and active.get("segment") == "break_previous":
+        return "%s课间前半段：沿用「%s」%s" % (
+            prefix, active["subject"], period)
+    if active and active.get("segment") == "break_next":
+        return "%s课间后半段：准备「%s」%s" % (
+            prefix, active["subject"], period)
+    if active and active.get("segment") == "after_school":
+        return "%s放学后 5 分钟内：沿用「%s」" % (
+            prefix, active["subject"])
     if data.get("onClass") and subject:
         return "%s当前课程：%s（%s%s）" % (
             prefix, subject, state or "OnClass", period)

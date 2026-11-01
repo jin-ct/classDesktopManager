@@ -110,6 +110,8 @@ def main():
           config.DEFAULTS.get("disable_personification") is False)
     check("IPC 联动默认关闭",
           config.DEFAULTS.get("classisland_ipc") is False)
+    check("课时快捷方式默认关闭",
+          config.DEFAULTS.get("lesson_shortcuts") is False)
     check("中性文案不含第一人称",
           all("我" not in text for text in PLAIN_COPY.values()))
 
@@ -150,6 +152,9 @@ def main():
     settings.show()
     check("设置页提供 IPC 联动选项",
           settings.v_lesson_ipc.get() is False)
+    check("设置页提供课时快捷方式选项",
+          settings.v_lesson_shortcuts.get() is False
+          and settings.v_shortcut_count.get() == 5)
     settings.v_sound.set(False)
     settings.show()
     check("再次聚焦不会丢弃未保存草稿", settings.v_sound.get() is False)

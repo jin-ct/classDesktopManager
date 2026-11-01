@@ -52,6 +52,10 @@ def history_path():
     return os.path.join(appdata_dir(), "history.json")
 
 
+def lesson_shortcuts_path():
+    return os.path.join(appdata_dir(), "lesson-shortcuts.json")
+
+
 def install_dir():
     """程序所在目录（用于放置快捷方式 / 说明文件）。"""
     if is_frozen():

@@ -134,6 +134,11 @@ DEFAULTS = {
     "classisland_enabled": False,   # 是否按 ClassIsland 当前课程辅助分类
     "classisland_auto": False,      # 上课时是否直接归档（不弹提醒）
     "classisland_ipc": False,       # 使用内置 IPC helper，失败时回退插件快照
+    "lesson_shortcuts": False,      # 上课时在桌面放对应科目文件快捷方式
+    "lesson_shortcut_count": 5,     # 每次最多创建多少个快捷方式
+    "lesson_compact_reminders": True,  # 首次强提醒后，后续只在角落提醒
+    "lesson_reminder_behavior_version": 2,
+    "lesson_first_archive_subjects": [],  # 已完成首次自动归档强提醒的科目
     "force_archive": False,         # 强制归档：去掉「稍后处理」和关闭键
 }
 
@@ -164,6 +169,17 @@ def load():
             except Exception:
                 data = {}
         cfg = _merge_defaults(data)
+        try:
+            reminder_version = int(
+                data.get("lesson_reminder_behavior_version") or 0
+            ) if isinstance(data, dict) else 0
+        except (TypeError, ValueError):
+            reminder_version = 0
+        if reminder_version < 2:
+            # Older builds could save False when the invisible checkbox label
+            # was clicked. Apply the corrected default once per upgrade.
+            cfg["lesson_compact_reminders"] = True
+            cfg["lesson_reminder_behavior_version"] = 2
         if not cfg.get("subjects"):
             cfg["subjects"] = build_default_subjects(cfg.get("desktop_path") or None)
         return cfg
@@ -337,6 +353,24 @@ def append_history(name, subject, limit=300):
                 json.dump(hist, f, ensure_ascii=False, indent=1)
         except Exception:
             pass
+
+
+def remove_last_history(name, subject):
+    """Undo the newest matching history item after a cancelled archive."""
+    with _LOCK:
+        hist = load_history()
+        for index in range(len(hist) - 1, -1, -1):
+            record = hist[index]
+            if (record.get("name") == name
+                    and record.get("subject") == subject):
+                hist.pop(index)
+                try:
+                    with open(paths.history_path(), "w", encoding="utf-8") as f:
+                        json.dump(hist, f, ensure_ascii=False, indent=1)
+                except Exception:
+                    pass
+                return True
+    return False
 
 
 def keyword_hit(filename, cfg):

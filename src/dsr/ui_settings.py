@@ -99,6 +99,8 @@ class SettingsWindow:
             "v_lesson": ("classisland_enabled", False),
             "v_lesson_auto": ("classisland_auto", False),
             "v_lesson_ipc": ("classisland_ipc", False),
+            "v_lesson_shortcuts": ("lesson_shortcuts", False),
+            "v_shortcut_count": ("lesson_shortcut_count", 5),
         }
         for attr, (key, default) in values.items():
             var = getattr(self, attr, None)
@@ -242,6 +244,32 @@ class SettingsWindow:
         self.v_lesson_auto = self._var("classisland_auto")
         self._check(c_ci, "上课时直接归档到对应科目文件夹，不再弹气泡",
                     self.v_lesson_auto)
+        self.v_lesson_shortcuts = self._var("lesson_shortcuts")
+        self._check(
+            c_ci,
+            "上课时为对应科目中修改日期最新的文件创建桌面快捷方式",
+            self.v_lesson_shortcuts)
+        shortcut_row = tk.Frame(c_ci, bg=CARD)
+        shortcut_row.pack(fill="x", padx=px(14), pady=(px(2), px(4)))
+        tk.Label(shortcut_row, text="创建前", bg=CARD, fg=TEXT,
+                 font=_font(9)).pack(side="left")
+        self.v_shortcut_count = tk.IntVar(
+            value=int(self.cfg.get("lesson_shortcut_count") or 5))
+        tk.Spinbox(
+            shortcut_row, from_=1, to=50, width=5,
+            textvariable=self.v_shortcut_count, justify="center",
+            font=_font(9), bg=SOFT, fg=TEXT, relief="flat",
+            highlightthickness=0).pack(side="left", padx=px(6))
+        tk.Label(shortcut_row, text="个（按修改日期从新到旧排序）",
+                 bg=CARD, fg=MUTED, font=_font(9)).pack(side="left")
+        tk.Label(
+            c_ci,
+            text="课间前半段沿用上一节，后半段切换到下一节；放学后前"
+                 " 5 分钟仍沿用最后一节。科目切换时自动删除上一组快捷方式，"
+                 "并为下一科重建；不会修改归档文件夹中的原文件。",
+            bg=CARD, fg=MUTED, font=_font(8), anchor="w", justify="left",
+            wraplength=px(540)).pack(anchor="w", padx=px(14),
+                                      pady=(0, px(6)))
         tk.Label(c_ci,
                  text="开启 IPC 后，程序在首次保存并启用时解压内置 helper，"
                       "通过 ClassIsland 官方 IPC 获取课程；无需安装配套插件。"
@@ -610,6 +638,8 @@ class SettingsWindow:
         self.v_lesson.set(False)
         self.v_lesson_auto.set(False)
         self.v_lesson_ipc.set(False)
+        self.v_lesson_shortcuts.set(False)
+        self.v_shortcut_count.set(5)
         self._refresh_ci_label()
         self._refresh_dl_label()
         for k, _l in config.AUTO_KIND_CHOICES:
@@ -642,6 +672,12 @@ class SettingsWindow:
         cfg["classisland_enabled"] = bool(self.v_lesson.get())
         cfg["classisland_auto"] = bool(self.v_lesson_auto.get())
         cfg["classisland_ipc"] = bool(self.v_lesson_ipc.get())
+        cfg["lesson_shortcuts"] = bool(self.v_lesson_shortcuts.get())
+        try:
+            shortcut_count = int(self.v_shortcut_count.get())
+        except (TypeError, ValueError, tk.TclError):
+            shortcut_count = 5
+        cfg["lesson_shortcut_count"] = max(1, min(50, shortcut_count))
         cfg["subjects"] = self.cfg.get("subjects", [])
         cfg["first_run"] = False
         ok, err = config.save(cfg)
