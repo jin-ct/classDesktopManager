@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net472</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <AssemblyName>ClassIslandIpcHelper</AssemblyName>
+    <RootNamespace>ClassIslandIpcHelper</RootNamespace>
+    <ApplicationIcon />
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="ClassIsland.Shared.IPC" Version="2.1.0.1" />
+  </ItemGroup>
+
+</Project>

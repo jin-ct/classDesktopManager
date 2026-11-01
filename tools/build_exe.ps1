@@ -12,6 +12,10 @@ $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 $log = Join-Path $root "build\pyinstaller.log"
 New-Item -ItemType Directory -Force -Path (Join-Path $root "build") | Out-Null
+$helperBundle = Join-Path $root "src\dsr\assets\classisland-ipc-helper.zip"
+if (-not (Test-Path $helperBundle)) {
+  throw "Missing IPC helper bundle. Run tools\build_ipc_helper.ps1 first."
+}
 
 $args = @(
   "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--windowed",

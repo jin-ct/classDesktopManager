@@ -98,6 +98,7 @@ class SettingsWindow:
             "v_downloads": ("watch_downloads", False),
             "v_lesson": ("classisland_enabled", False),
             "v_lesson_auto": ("classisland_auto", False),
+            "v_lesson_ipc": ("classisland_ipc", False),
         }
         for attr, (key, default) in values.items():
             var = getattr(self, attr, None)
@@ -235,13 +236,17 @@ class SettingsWindow:
         self.v_lesson = self._var("classisland_enabled")
         self._check(c_ci, "按 ClassIsland 当前课程建议归档科目（默认关闭）",
                     self.v_lesson)
+        self.v_lesson_ipc = self._var("classisland_ipc")
+        self._check(c_ci, "使用 IPC 联动 ClassIsland（无需安装插件）",
+                    self.v_lesson_ipc)
         self.v_lesson_auto = self._var("classisland_auto")
         self._check(c_ci, "上课时直接归档到对应科目文件夹，不再弹气泡",
                     self.v_lesson_auto)
         tk.Label(c_ci,
-                 text="需要在 ClassIsland 里安装「classDesktopManager 课程联动」"
-                      "插件。插件只在本机写一个状态文件，不上传任何数据；"
-                      "关掉 ClassIsland 或超过一分钟没更新就自动忽略。",
+                 text="开启 IPC 后，程序在首次保存并启用时解压内置 helper，"
+                      "通过 ClassIsland 官方 IPC 获取课程；无需安装配套插件。"
+                      "未开启 IPC 时继续兼容原插件状态文件。IPC 暂不可用时"
+                      "会自动回退到仍在更新的插件快照。",
                  bg=CARD, fg=MUTED, font=_font(8), anchor="w", justify="left",
                  wraplength=px(540)).pack(anchor="w", padx=px(14),
                                            pady=(0, px(6)))
@@ -385,7 +390,14 @@ class SettingsWindow:
     # ------------------------------------------------- ClassIsland 联动
     def _refresh_ci_label(self):
         try:
-            text = lesson.describe()
+            preview_cfg = dict(self.cfg)
+            preview_cfg["classisland_ipc"] = bool(self.v_lesson_ipc.get())
+            if (preview_cfg["classisland_ipc"]
+                    and not self.app.cfg.get("classisland_ipc")):
+                text = "保存设置后将解压并启动 IPC helper"
+            else:
+                text = lesson.describe(cfg=preview_cfg,
+                                       ipc=self.app.lesson_ipc)
         except Exception:
             text = "无法读取 ClassIsland 状态"
         if not self.v_lesson.get():
@@ -597,6 +609,7 @@ class SettingsWindow:
         self.cfg["downloads_path"] = ""
         self.v_lesson.set(False)
         self.v_lesson_auto.set(False)
+        self.v_lesson_ipc.set(False)
         self._refresh_ci_label()
         self._refresh_dl_label()
         for k, _l in config.AUTO_KIND_CHOICES:
@@ -628,6 +641,7 @@ class SettingsWindow:
         cfg["downloads_path"] = str(self.cfg.get("downloads_path") or "").strip()
         cfg["classisland_enabled"] = bool(self.v_lesson.get())
         cfg["classisland_auto"] = bool(self.v_lesson_auto.get())
+        cfg["classisland_ipc"] = bool(self.v_lesson_ipc.get())
         cfg["subjects"] = self.cfg.get("subjects", [])
         cfg["first_run"] = False
         ok, err = config.save(cfg)

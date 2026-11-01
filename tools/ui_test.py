@@ -37,6 +37,7 @@ class FakeApp:
         })
         self.preview = None
         self.opened_subjects = []
+        self.lesson_ipc = FakeLessonIpc()
 
     def resolve_downloads_path(self):
         return ""
@@ -72,6 +73,14 @@ class FakeApp:
         pass
 
 
+class FakeLessonIpc:
+    def raw(self, _max_age):
+        return None
+
+    def status_text(self):
+        return "IPC 未连接"
+
+
 def main():
     winapi.set_dpi_awareness()
     import tkinter as tk
@@ -99,6 +108,8 @@ def main():
 
     check("禁用拟人化默认关闭",
           config.DEFAULTS.get("disable_personification") is False)
+    check("IPC 联动默认关闭",
+          config.DEFAULTS.get("classisland_ipc") is False)
     check("中性文案不含第一人称",
           all("我" not in text for text in PLAIN_COPY.values()))
 
@@ -137,6 +148,8 @@ def main():
 
     settings = SettingsWindow(app)
     settings.show()
+    check("设置页提供 IPC 联动选项",
+          settings.v_lesson_ipc.get() is False)
     settings.v_sound.set(False)
     settings.show()
     check("再次聚焦不会丢弃未保存草稿", settings.v_sound.get() is False)

@@ -27,5 +27,15 @@ classisland-plugin/bin/
 classisland-plugin/obj/
 classisland-plugin/cipx/
 
+# ClassIsland IPC helper
+classisland-ipc-helper/bin/
+classisland-ipc-helper/obj/
+classisland-ipc-helper/.dotnet-home/
+classisland-ipc-helper/.nuget-packages/
+classisland-ipc-helper/.localappdata/
+classisland-ipc-helper/.appdata/
+classisland-ipc-helper/*.log
+classisland-ipc-helper/*.tmp.zip
+
 # 构建产物
 dist/

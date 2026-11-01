@@ -22,6 +22,7 @@ import traceback
 
 from . import config, lesson, paths, usbscan, winapi
 from .bubble import BubbleManager
+from .classisland_ipc import ClassIslandIpcClient
 from .desktopwatch import DesktopWatcher
 from .tray import TrayIcon
 from .uithread import UiThread
@@ -100,6 +101,7 @@ class App:
         self.watcher = None
         self.dl_watcher = None
         self.downloads = ""
+        self.lesson_ipc = ClassIslandIpcClient(log_fn=_log)
 
         self.main_window = None
         self.settings_window = None
@@ -120,8 +122,16 @@ class App:
         self._start_watcher()
         self._sync_downloads_watcher()
         self._start_detect_worker()
+        self._sync_classisland_ipc()
         self._sync_autostart()
         self.root.after(120, self._pump_ui)
+
+    def _sync_classisland_ipc(self):
+        """Start the optional IPC helper only when explicitly enabled."""
+        if self.cfg.get("classisland_ipc"):
+            self.lesson_ipc.start()
+        else:
+            self.lesson_ipc.stop()
 
     def _start_ui_thread(self):
         def setup(thread):
@@ -233,6 +243,7 @@ class App:
                 self.watcher.stop()
             if self.dl_watcher:
                 self.dl_watcher.stop()
+            self.lesson_ipc.stop()
         except Exception:
             pass
         try:
@@ -372,6 +383,7 @@ class App:
             if self.dl_watcher:
                 self.dl_watcher.set_interval(float(self.cfg.get("watch_interval") or 1.0))
         self._sync_downloads_watcher()
+        self._sync_classisland_ipc()
         self._sync_autostart()
         if self.tray:
             self.ui_thread.post(
@@ -427,7 +439,7 @@ class App:
         # ClassIsland 联动：正在上的课优先于文件名推断
         lesson_subject = None
         if self.cfg.get("classisland_enabled"):
-            info = lesson.current()
+            info = lesson.current(cfg=self.cfg, ipc=self.lesson_ipc)
             if info:
                 lesson_subject = info["subject"]
                 subject = lesson_subject

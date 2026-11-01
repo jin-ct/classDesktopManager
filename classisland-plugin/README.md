@@ -2,6 +2,9 @@
 
 这个插件把 [ClassIsland](https://github.com/ClassIsland/ClassIsland) 的**当前课程**同步给 [classDesktopManager](https://github.com/olykin/classDesktopManager)：老师在上「数学」课时，新出现在桌面或下载文件夹里的文件就会优先建议归档到「数学」文件夹。
 
+> 新版 classDesktopManager 已支持无需插件的官方 IPC 联动。这个插件仍然可用，
+> 也是 IPC 未启用或暂时不可用时的自动回退通道。
+
 ## 它做了什么
 
 - 订阅 ClassIsland 的上课、课间、放学和状态变化事件；
