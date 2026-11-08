@@ -154,6 +154,29 @@ def main():
 
     settings = SettingsWindow(app)
     settings.show()
+    root.update_idletasks()
+    check("设置页触摸拖动绑定覆盖白色卡片",
+          settings.scroll._touch_drag_tag in
+          settings.char_card.title_label.bindtags())
+    before_touch = settings.scroll.canvas.yview()[0]
+    first_card = settings.scroll.body.winfo_children()[0]
+    first_card.event_generate("<ButtonPress-1>", x=40, y=80)
+    first_card.event_generate("<B1-Motion>", x=40, y=60)
+    first_card.event_generate("<B1-Motion>", x=40, y=20)
+    first_card.event_generate("<ButtonRelease-1>", x=40, y=20)
+    root.update_idletasks()
+    after_touch = settings.scroll.canvas.yview()[0]
+    check("设置页卡片上向上拖动可滚动",
+          after_touch > before_touch,
+          "%r -> %r" % (before_touch, after_touch))
+    app.preview = None
+    preview_btn = settings.char_preview_button
+    preview_btn.event_generate("<ButtonPress-1>", x=5, y=30)
+    preview_btn.event_generate("<B1-Motion>", x=5, y=10)
+    preview_btn.event_generate("<B1-Motion>", x=5, y=0)
+    preview_btn.event_generate("<ButtonRelease-1>", x=5, y=0)
+    root.update_idletasks()
+    check("设置页拖动结束不会误触按钮", app.preview is None)
     check("设置页提供 IPC 联动选项",
           settings.v_lesson_ipc.get() is False)
     check("设置页提供课时快捷方式选项",

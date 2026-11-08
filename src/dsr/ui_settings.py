@@ -394,6 +394,7 @@ class SettingsWindow:
         self.v_disable_personification.trace_add(
             "write", lambda *_args: self._update_personification_ui())
         self._update_personification_ui()
+        self.scroll.enable_touch_scroll()
 
     def _card(self, parent, title):
         outer = Card(parent, title)
