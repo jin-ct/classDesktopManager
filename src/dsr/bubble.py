@@ -158,6 +158,10 @@ def ensure_overlay_class():
 
 
 def _overlay_wndproc(hwnd, msg, wparam, lparam):
+    if msg == winapi.WM_NCHITTEST:
+        # The dim layer is purely visual. Let clicks reach the window beneath
+        # it instead of swallowing interaction while the reminder is open.
+        return winapi.HTTRANSPARENT
     if msg == winapi.WM_ERASEBKGND:
         hdc = user32.GetDC(hwnd)
         if hdc:
@@ -183,7 +187,7 @@ def _wndproc(hwnd, msg, wparam, lparam):
 
 # ------------------------------------------------------------------ 遮罩
 class OverlayWindow:
-    """A dim, non-activating full-work-area layer behind a centered bubble."""
+    """A dim, click-through full-work-area layer behind a centered bubble."""
 
     def __init__(self, alpha=112):
         self.hwnd = None
@@ -194,7 +198,8 @@ class OverlayWindow:
         left, top, right, bottom = winapi.monitor_work_area()
         hinst = winapi.kernel32.GetModuleHandleW(None)
         style = (winapi.WS_EX_LAYERED | winapi.WS_EX_TOPMOST |
-                 winapi.WS_EX_TOOLWINDOW | winapi.WS_EX_NOACTIVATE)
+                 winapi.WS_EX_TOOLWINDOW | winapi.WS_EX_NOACTIVATE |
+                 winapi.WS_EX_TRANSPARENT)
         self.hwnd = user32.CreateWindowExW(
             style, _OVERLAY_CLASS, "归档强提醒遮罩", winapi.WS_POPUP,
             left, top, max(1, right - left), max(1, bottom - top),

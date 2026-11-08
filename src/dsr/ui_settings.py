@@ -93,6 +93,7 @@ class SettingsWindow:
             "v_duration": ("duration", 14),
             "v_ask": ("ask_unknown", True),
             "v_force": ("force_archive", False),
+            "v_hide_dialog_close": ("hide_dialog_close_button", False),
             "v_disable_personification": (
                 "disable_personification", False),
             "v_downloads": ("watch_downloads", False),
@@ -137,6 +138,7 @@ class SettingsWindow:
         self.v_duration = tk.IntVar(value=int(self.cfg.get("duration") or 14))
         self.v_ask = self._var("ask_unknown")
         self.v_force = self._var("force_archive")
+        self.v_hide_dialog_close = self._var("hide_dialog_close_button")
         self.v_disable_personification = self._var("disable_personification")
         self.v_kinds = {}
         _cur_kinds = config.auto_kinds(self.cfg)
@@ -154,7 +156,16 @@ class SettingsWindow:
                     self.v_force)
         tk.Label(c1,
                  text="开启后归档提醒不会自动消失，必须选一个科目文件夹；"
-                      "关闭后恢复「稍后处理」与关闭键。",
+                      "关闭后恢复「稍后处理」；关闭键还取决于下方的全局选项。",
+                 bg=CARD, fg=MUTED, font=_font(8), anchor="w", justify="left",
+                 wraplength=px(540)).pack(anchor="w", padx=px(14),
+                                           pady=(0, px(6)))
+
+        self._check(c1, "对话框不显示右上角关闭按钮",
+                    self.v_hide_dialog_close)
+        tk.Label(c1,
+                 text="开启后所有提醒对话框都会隐藏右上角的关闭按钮；"
+                      "对话框仍可按设定时长自动消失，也可以使用其中的操作按钮。",
                  bg=CARD, fg=MUTED, font=_font(8), anchor="w", justify="left",
                  wraplength=px(540)).pack(anchor="w", padx=px(14),
                                            pady=(0, px(6)))
@@ -600,17 +611,21 @@ class SettingsWindow:
             "accent": "#2F855A",
         }
         old = (self.app.cfg.get("character"), self.app.cfg.get("corner"),
-               self.app.cfg.get("disable_personification"))
+               self.app.cfg.get("disable_personification"),
+               self.app.cfg.get("hide_dialog_close_button"))
         self.app.cfg["character"] = cid
         self.app.cfg["corner"] = self.v_corner.get()
         self.app.cfg["disable_personification"] = bool(
             self.v_disable_personification.get())
+        self.app.cfg["hide_dialog_close_button"] = bool(
+            self.v_hide_dialog_close.get())
         # Preview uses a finite lifetime even in force mode so it cannot trap
         # the settings window while the user is experimenting.
         self.app._show(spec, duration=max(8, int(self.v_duration.get())))
         self.app.cfg["character"] = old[0]
         self.app.cfg["corner"] = old[1]
         self.app.cfg["disable_personification"] = old[2]
+        self.app.cfg["hide_dialog_close_button"] = old[3]
 
     def _reset(self):
         if not messagebox.askyesno("恢复默认", "确定把所有设置恢复为默认值吗？",
@@ -632,6 +647,7 @@ class SettingsWindow:
         self.v_paused.set(False)
         self.v_ask.set(True)
         self.v_force.set(False)
+        self.v_hide_dialog_close.set(False)
         self.v_disable_personification.set(False)
         self.v_downloads.set(False)
         self.cfg["downloads_path"] = ""
@@ -662,6 +678,8 @@ class SettingsWindow:
         cfg["paused"] = bool(self.v_paused.get())
         cfg["ask_unknown"] = bool(self.v_ask.get())
         cfg["force_archive"] = bool(self.v_force.get())
+        cfg["hide_dialog_close_button"] = bool(
+            self.v_hide_dialog_close.get())
         cfg["disable_personification"] = bool(
             self.v_disable_personification.get())
         kinds = [k for k, _l in config.AUTO_KIND_CHOICES

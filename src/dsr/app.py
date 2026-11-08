@@ -573,6 +573,10 @@ class App:
         plain = bool(self.cfg.get("disable_personification"))
         spec = plain_spec(spec) if plain else dict(spec)
         spec.setdefault("accent", "#2F855A")
+        if self.cfg.get("hide_dialog_close_button"):
+            spec["closable"] = False
+        else:
+            spec.setdefault("closable", True)
         spec["show_character"] = not plain
         spec["character_path"] = None if plain else self._character_path()
         spec["flip"] = False if plain else corner in ("bl", "tl")

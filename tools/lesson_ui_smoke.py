@@ -64,6 +64,14 @@ def main():
         print("FAIL overlay hwnd")
         ok = False
     else:
+        overlay_left, overlay_top, _right, _bottom = winapi.monitor_work_area()
+        hit_outside = user32.WindowFromPoint(winapi.POINT(
+            overlay_left + 8, overlay_top + 8))
+        if hit_outside != win.overlay.hwnd:
+            print("PASS overlay click-through")
+        else:
+            print("FAIL overlay click-through", hit_outside)
+            ok = False
         alpha = ctypes.c_ubyte()
         flags = wintypes.DWORD()
         user32.GetLayeredWindowAttributes.argtypes = [

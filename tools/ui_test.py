@@ -64,6 +64,8 @@ class FakeApp:
         if self.cfg.get("disable_personification"):
             from dsr.app import plain_spec
             spec = plain_spec(spec)
+        if self.cfg.get("hide_dialog_close_button"):
+            spec["closable"] = False
         self.preview = (spec, duration, on_action)
 
     def _spawn(self, _fn, *_args, **_kwargs):
@@ -108,6 +110,8 @@ def main():
 
     check("禁用拟人化默认关闭",
           config.DEFAULTS.get("disable_personification") is False)
+    check("对话框关闭按钮默认显示",
+          config.DEFAULTS.get("hide_dialog_close_button") is False)
     check("IPC 联动默认关闭",
           config.DEFAULTS.get("classisland_ipc") is False)
     check("课时快捷方式默认关闭",
@@ -177,6 +181,7 @@ def main():
     check("重新打开设置会丢弃旧草稿", bool(settings.v_sound.get()))
 
     settings.v_force.set(True)
+    settings.v_hide_dialog_close.set(False)
     settings.v_move.set(False)
     settings.v_open.set(False)
     settings.v_disable_personification.set(True)
@@ -192,6 +197,15 @@ def main():
     check("中性预览不绘制人物", preview.get("show_character") is False)
     check("预览后恢复临时配置",
           app.cfg.get("disable_personification") is False)
+
+    settings.v_force.set(False)
+    settings.v_hide_dialog_close.set(True)
+    settings._preview()
+    preview, _duration, _action = app.preview
+    check("全局选项隐藏所有对话框关闭键",
+          preview.get("closable") is False)
+    check("预览后恢复关闭键临时配置",
+          app.cfg.get("hide_dialog_close_button") is False)
 
     from dsr import bubbledraw
     sample = {
@@ -231,6 +245,7 @@ def main():
     integration_cfg.update({
         "disable_personification": True,
         "sound": False,
+        "hide_dialog_close_button": True,
     })
     integration = App(root, integration_cfg)
     integration.ui_thread = ImmediateUi()
@@ -242,6 +257,8 @@ def main():
     integration_text = integration.bubbles.spec.get("title", "")
     check("应用气泡入口使用中性标题",
           integration_text == "发现新文件", integration_text)
+    check("应用气泡入口应用全局关闭键选项",
+          integration.bubbles.spec.get("closable") is False)
 
     picker = FolderPicker(
         app, os.path.join(desktop, "扫描件.pdf"), 100, "桌面", "office")
