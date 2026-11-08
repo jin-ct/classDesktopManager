@@ -157,6 +157,7 @@ namespace ClassIslandIpcHelper
                 var nextSubject = lessons.NextClassSubject;
                 var state = lessons.CurrentState;
                 var item = lessons.CurrentTimeLayoutItem;
+                var nextItem = lessons.NextClassTimeLayoutItem;
                 var isOnClass = state == TimeState.OnClass
                     && lessons.IsTimerRunning;
                 var subjectName = IsUsableSubject(subject)
@@ -199,6 +200,12 @@ namespace ClassIslandIpcHelper
                     { "nextSubject", IsUsableSubject(nextSubject)
                         ? nextSubject.Name.Trim()
                         : null },
+                    { "nextStart", FormatTime(nextItem == null
+                        ? (TimeSpan?)null
+                        : nextItem.StartTime) },
+                    { "nextEnd", FormatTime(nextItem == null
+                        ? (TimeSpan?)null
+                        : nextItem.EndTime) },
                     { "lessonConfirmed", lessons.IsLessonConfirmed },
                     { "classPlanEnabled", lessons.IsClassPlanEnabled },
                     { "classPlanLoaded", lessons.IsClassPlanLoaded },

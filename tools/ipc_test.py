@@ -37,6 +37,8 @@ def _teacher_state(now):
         "onClass": True,
         "subject": "数学",
         "nextSubject": "英语",
+        "nextStart": "08:50:00",
+        "nextEnd": "09:30:00",
         "start": "08:00:00",
         "end": "08:40:00",
     }
@@ -53,7 +55,8 @@ def main():
     check("官方 IPC 程序集在压缩包内",
           "ClassIsland.Shared.IPC.dll" in names)
     check("helper 包含课间上下文缓存",
-          "lastSubject".encode("utf-16le") in helper_bytes)
+          "lastSubject".encode("utf-16le") in helper_bytes
+          and "nextStart".encode("utf-16le") in helper_bytes)
 
     old_snapshot_path = lesson.snapshot_path
     try:
@@ -79,7 +82,9 @@ def main():
             check("优先使用 IPC 状态",
                   got and got["subject"] == "数学" and got["source"] == "ipc"
                   and got["start"] == "08:00:00"
-                  and got["end"] == "08:40:00",
+                  and got["end"] == "08:40:00"
+                  and got["next"] == "英语"
+                  and got["nextStart"] == "08:50:00",
                   repr(got))
             live_text = lesson.describe(cfg=cfg, ipc=ipc)
             check("状态说明包含课程时间段",
@@ -100,8 +105,10 @@ def main():
                   got and got["source"] == "plugin", repr(got))
 
             appdata = os.path.join(temp, "appdata")
+            state_changes = []
             client = ClassIslandIpcClient(
-                appdata_dir=appdata, helper_zip=bundle)
+                appdata_dir=appdata, helper_zip=bundle,
+                on_state_change=lambda data: state_changes.append(data))
             helper_root = os.path.join(appdata, "helpers", "classisland-ipc")
             check("构造时不提前解压 helper",
                   not os.path.exists(helper_root))
@@ -133,6 +140,8 @@ def main():
             check("IPC 客户端解析当前课程",
                   got and got["subject"] == "数学"
                   and got["next"] == "英语", repr(got))
+            check("IPC 状态变化会通知后台解锁检测",
+                  state_changes and state_changes[-1]["state"] == "OnClass")
     finally:
         lesson.snapshot_path = old_snapshot_path
 

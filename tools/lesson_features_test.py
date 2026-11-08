@@ -10,12 +10,13 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 from datetime import datetime
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
-from dsr import bubbledraw, config, lesson, paths  # noqa: E402
+from dsr import bubbledraw, config, fileops, lesson, paths, winapi  # noqa: E402
 from dsr.app import App  # noqa: E402
 from dsr.lesson_shortcuts import LessonShortcutManager  # noqa: E402
 
@@ -37,6 +38,9 @@ def main():
     check("课时快捷方式默认关闭", config.DEFAULTS["lesson_shortcuts"] is False)
     check("快捷方式数量默认为 5",
           config.DEFAULTS["lesson_shortcut_count"] == 5)
+    check("快捷方式排序默认关闭且课前课后窗口为 5 分钟",
+          config.DEFAULTS["lesson_sort_shortcuts"] is False
+          and config.DEFAULTS["lesson_period_grace_minutes"] == 5)
     check("下次角落提醒默认勾选",
           config.DEFAULTS["lesson_compact_reminders"] is True)
 
@@ -62,13 +66,15 @@ def main():
     recess = dict(base, state="OnBreakingTime", onClass=False,
                   subject=None, start="10:40:00", end="10:50:00")
     got = lesson.effective(recess, now=at(10, 44, 59))
-    check("课间前半段归上一节课",
+    check("上一节课后窗口归上一节课",
           got and got["subject"] == "数学"
-          and got["segment"] == "break_previous", repr(got))
+          and got["segment"] == "pre_recess", repr(got))
     got = lesson.effective(recess, now=at(10, 45))
-    check("课间后半段归下一节课",
+    check("下一节课前窗口归下一节课",
           got and got["subject"] == "英语"
-          and got["segment"] == "break_next", repr(got))
+          and got["segment"] == "pre_class", repr(got))
+    got = lesson.effective(recess, now=at(10, 47), grace_minutes=2)
+    check("课前课后窗口分钟数可调", got is None, repr(got))
 
     after = dict(base, state="OnAfterSchool", onClass=False,
                  subject=None, start="16:00:00", end="23:59:59",
@@ -128,6 +134,9 @@ def main():
 
         manager = LessonShortcutManager(
             desktop, manifest_path=manifest, runner=fake_linker)
+        desktop_refreshes = []
+        old_refresh_desktop = winapi.refresh_desktop
+        winapi.refresh_desktop = lambda: desktop_refreshes.append(True)
         links = manager.refresh("数学", 2)
         names = [os.path.basename(item["link"]) for item in links]
         check("快捷方式按修改日期倒序取前 N 个",
@@ -138,6 +147,18 @@ def main():
               == ["new.pdf", "middle.pdf"], repr(links))
         check("快捷方式清单已写入",
               len(json.load(open(manifest, encoding="utf-8"))) == 2)
+        check("快捷方式变更后通过 Shell API 刷新桌面",
+              desktop_refreshes == [True], repr(desktop_refreshes))
+
+        links = manager.refresh("数学", 2, sort_by_modified=True)
+        names = [os.path.basename(item["link"]) for item in links]
+        link_times = [os.stat(item["link"]).st_mtime_ns for item in links]
+        check("按修改日期排序时旧文件在前、新文件在后",
+              names == ["middle.pdf.lnk", "new.pdf.lnk"]
+              and link_times == sorted(link_times), repr(names))
+        check("快捷方式顺序与原文件时间顺序一致",
+              [os.path.basename(item["target"]) for item in links]
+              == ["middle.pdf", "new.pdf"])
 
         manager.clear()
         check("时段结束后只清理自己创建的快捷方式",
@@ -160,6 +181,8 @@ def main():
               bool(actual_links) and os.path.isfile(actual_links[0]["link"]),
               repr(actual_links))
         actual.clear()
+        winapi.refresh_desktop = old_refresh_desktop
+        check("桌面刷新使用 Windows Shell API", winapi.refresh_desktop())
 
         for name in ("测试.pdf",):
             path = os.path.join(desktop, name)
@@ -180,13 +203,20 @@ def main():
         app._ui = lambda fn: fn()
         app._spawn = lambda *_args, **_kwargs: None
         app._claim_first_auto_archive = lambda _subject: True
+        app._pending_unlock = []
+        app._pending_unlock_lock = threading.RLock()
+        app._unlock_event = threading.Event()
+        shortcut_refreshes = []
+        app._refresh_active_shortcuts = lambda: shortcut_refreshes.append(True)
 
         def capture(spec, duration=None, on_action=None, centered=False,
-                    overlay=False, corner_override=None):
+                    overlay=False, corner_override=None, topmost=True,
+                    closable_override=None):
             completed.update({
                 "spec": spec, "duration": duration,
                 "on_action": on_action, "centered": centered,
                 "overlay": overlay, "corner_override": corner_override,
+                "topmost": topmost, "closable_override": closable_override,
             })
 
         app._show = capture
@@ -219,6 +249,50 @@ def main():
             os.path.join(desktop, "第二次.pdf"), "数学")
         check("取消归档会把文件移回原位置",
               os.path.isfile(os.path.join(desktop, "第二次.pdf")))
+
+        old_remove_verified = fileops.remove_verified_source
+        fileops.remove_verified_source = lambda _src, _target: "busy"
+        locked_src = os.path.join(desktop, "锁定的文件.pdf")
+        with open(locked_src, "wb") as handle:
+            handle.write(b"locked file")
+        before_shortcuts = len(shortcut_refreshes)
+        status = app._stage_move(
+            locked_src, "数学", "桌面", auto=False, notify=False)
+        check("源文件被占用时保留副本并等待删除",
+              status == "pending"
+              and os.path.isfile(locked_src)
+              and os.path.isfile(os.path.join(
+                  desktop, "数学", "锁定的文件.pdf")))
+        check("源文件删除前不刷新快捷方式",
+              len(shortcut_refreshes) == before_shortcuts)
+        fileops.remove_verified_source = old_remove_verified
+        pending_record = app._pending_unlock[0]
+        app._retry_pending_move(pending_record)
+        check("源文件解锁后删除并刷新快捷方式",
+              not os.path.exists(locked_src)
+              and len(shortcut_refreshes) == before_shortcuts + 1)
+
+        old_target = os.path.join(desktop, "数学", "同名.pdf")
+        with open(old_target, "wb") as handle:
+            handle.write(b"old content")
+        new_src = os.path.join(desktop, "同名.pdf")
+        with open(new_src, "wb") as handle:
+            handle.write(b"new content")
+        app._stage_move(new_src, "数学", "桌面", False, False)
+        check("同名文件替换先前归档而不是生成副本",
+              open(old_target, "rb").read() == b"new content"
+              and not os.path.exists(new_src)
+              and not os.path.exists(os.path.join(
+                  desktop, "数学", "同名 (2).pdf")))
+        app._show_desktop_reset("数学")
+        check("桌面重置提醒位于右下角且不置顶",
+              completed["spec"]["title"] == "桌面已重置"
+              and "当前科目：数学" in completed["spec"]["body"]
+              and completed["corner_override"] == "br"
+              and completed["topmost"] is False
+              and completed["closable_override"] is True
+              and not completed["centered"] and not completed["overlay"])
+        fileops.remove_verified_source = old_remove_verified
     finally:
         shutil.rmtree(temp, ignore_errors=True)
 

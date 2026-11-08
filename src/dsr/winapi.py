@@ -98,6 +98,8 @@ DT_CENTER = 0x00000001
 DT_VCENTER = 0x00000004
 DT_SINGLELINE = 0x00000020
 DT_NOPREFIX = 0x00000800
+SHCNE_ASSOCCHANGED = 0x08000000
+SHCNF_IDLIST = 0x0000
 
 # 窗口消息
 WM_PAINT = 0x000F
@@ -364,6 +366,9 @@ _bind(shell32.Shell_NotifyIconW, [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW
 _bind(shell32.SHGetKnownFolderPath,
       [ctypes.POINTER(GUID), wintypes.DWORD, wintypes.HANDLE,
        ctypes.POINTER(ctypes.c_wchar_p)], ctypes.c_long)
+_bind(shell32.SHChangeNotify,
+      [ctypes.c_long, wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p],
+      None)
 _bind(kernel32.GetModuleHandleW, [wintypes.LPCWSTR], wintypes.HMODULE)
 _bind(kernel32.CreateMutexW, [ctypes.c_void_p, wintypes.BOOL,
                               wintypes.LPCWSTR], wintypes.HANDLE)
@@ -590,6 +595,16 @@ def get_downloads_path():
     except Exception:
         pass
     return os.path.join(os.path.expanduser("~"), "Downloads")
+
+
+def refresh_desktop():
+    """Ask the Windows shell to refresh desktop icons without synthetic keys."""
+    try:
+        shell32.SHChangeNotify(
+            SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None)
+        return True
+    except Exception:
+        return False
 
 
 def list_removable_drives():

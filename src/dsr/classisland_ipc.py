@@ -23,7 +23,7 @@ import zipfile
 from . import paths
 
 HELPER_BUNDLE = "classisland-ipc-helper.zip"
-HELPER_VERSION = "2.1.0.1-2"
+HELPER_VERSION = "2.1.0.1-3"
 HELPER_EXE = "ClassIslandIpcHelper.exe"
 DEFAULT_STATE_MAX_AGE = 45
 
@@ -40,10 +40,12 @@ def _safe_extract(archive, target):
 class ClassIslandIpcClient:
     """Run the bundled helper and expose its latest validated lesson state."""
 
-    def __init__(self, appdata_dir=None, helper_zip=None, log_fn=None):
+    def __init__(self, appdata_dir=None, helper_zip=None, log_fn=None,
+                 on_state_change=None):
         self.appdata_dir = appdata_dir or paths.appdata_dir()
         self.helper_zip = helper_zip or paths.asset_path(HELPER_BUNDLE)
         self._log = log_fn or (lambda _msg: None)
+        self._on_state_change = on_state_change
 
         self._lock = threading.RLock()
         self._stop_event = None
@@ -234,6 +236,12 @@ class ClassIslandIpcClient:
                 self._state = data
                 self._last_state_at = time.monotonic()
                 self._error = ""
+        if kind == "state" and self._on_state_change is not None:
+            try:
+                self._on_state_change(dict(data))
+            except Exception:
+                self._log("处理课程状态变化回调失败：\n%s"
+                          % traceback.format_exc())
 
     # ------------------------------------------------------- extraction
     def _ensure_helper(self, stop_event):

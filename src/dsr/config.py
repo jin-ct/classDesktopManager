@@ -136,6 +136,8 @@ DEFAULTS = {
     "classisland_ipc": False,       # 使用内置 IPC helper，失败时回退插件快照
     "lesson_shortcuts": False,      # 上课时在桌面放对应科目文件快捷方式
     "lesson_shortcut_count": 5,     # 每次最多创建多少个快捷方式
+    "lesson_sort_shortcuts": False,  # 按原文件修改时间升序排列快捷方式
+    "lesson_period_grace_minutes": 5,  # 课前/课后归类窗口（分钟）
     "lesson_compact_reminders": True,  # 首次强提醒后，后续只在角落提醒
     "lesson_reminder_behavior_version": 2,
     "lesson_first_archive_subjects": [],  # 已完成首次自动归档强提醒的科目

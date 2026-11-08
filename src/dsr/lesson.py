@@ -21,7 +21,6 @@ from . import paths
 SNAPSHOT_NAME = "classisland.json"
 SCHEMA = 1
 DEFAULT_MAX_AGE = 60  # 秒；超过这个时间没更新就当作 ClassIsland 已退出
-AFTER_SCHOOL_GRACE = 5 * 60
 
 
 def snapshot_path():
@@ -50,8 +49,8 @@ def read_raw(max_age=DEFAULT_MAX_AGE):
 def current(max_age=DEFAULT_MAX_AGE, cfg=None, ipc=None):
     """当前有效的归档科目。
 
-    除正在上的课之外，课间前半段沿用上一节，后半段切换到下一节；
-    放学后的前 5 分钟仍沿用最后一节。返回::
+    正在上的课直接使用当前科目；上一节结束后和下一节开始前的可调窗口内，
+    分别沿用上一节或使用下一节。返回::
 
         {"subject": "数学", "state": "OnClass", "next": "语文", ...}
 
@@ -60,10 +59,11 @@ def current(max_age=DEFAULT_MAX_AGE, cfg=None, ipc=None):
     data, source = _select_raw(max_age, cfg, ipc)
     if not data:
         return None
-    return effective(data, source=source)
+    grace = _configured_grace(cfg)
+    return effective(data, source=source, grace_minutes=grace)
 
 
-def effective(data, source=None, now=None):
+def effective(data, source=None, now=None, grace_minutes=5):
     """把原始 ClassIsland 状态映射为当前应使用的科目和时段。"""
     if not isinstance(data, dict):
         return None
@@ -71,6 +71,7 @@ def effective(data, source=None, now=None):
     state = str(data.get("state") or "")
     state_key = state.lower().replace("_", "").replace(" ", "")
     next_subject = str(data.get("nextSubject") or "").strip()
+    next_start = str(data.get("nextStart") or "").strip()
     last_subject = str(data.get("lastSubject") or "").strip()
     start = str(data.get("start") or "").strip()
     end = str(data.get("end") or "").strip()
@@ -82,19 +83,23 @@ def effective(data, source=None, now=None):
         effective_subject = subject
         segment = "class"
     elif "break" in state_key:
-        start_s = _clock_seconds(start)
-        end_s = _clock_seconds(end)
-        if start_s is not None and end_s is not None and end_s >= start_s:
-            midpoint = (start_s + end_s) / 2.0
-            if now_seconds < midpoint:
-                effective_subject = last_subject or subject
-                segment = "break_previous"
-            else:
-                effective_subject = next_subject
-                segment = "break_next"
+        grace = _grace_seconds(grace_minutes)
+        last_end = _clock_seconds(
+            str(data.get("lastEnd") or "").strip())
+        next_begin = _clock_seconds(next_start or end)
+        if (next_begin is not None
+                and now_seconds >= next_begin - grace):
+            effective_subject = next_subject
+            segment = "pre_class"
+        elif (last_end is not None
+                and now_seconds <= last_end + grace):
+            effective_subject = last_subject or subject
+            segment = "pre_recess"
     elif "afterschool" in state_key:
         last_end = _clock_seconds(str(data.get("lastEnd") or "").strip())
-        if last_end is not None and now_seconds <= last_end + AFTER_SCHOOL_GRACE:
+        if (last_end is not None
+                and now_seconds <= last_end
+                + _grace_seconds(grace_minutes)):
             effective_subject = last_subject or subject
             segment = "after_school"
 
@@ -102,18 +107,20 @@ def effective(data, source=None, now=None):
         return None
     period_start = start
     period_end = end
-    if segment == "break_previous":
+    if segment == "pre_recess":
         period_start = str(data.get("lastStart") or start)
         period_end = str(data.get("lastEnd") or "")
-    elif segment in ("break_next", "after_school"):
-        period_start = start if segment == "break_next" else str(
+    elif segment in ("pre_class", "after_school"):
+        period_start = next_start if segment == "pre_class" else str(
             data.get("lastStart") or "")
-        period_end = end if segment == "break_next" else str(
+        period_end = end if segment == "pre_class" else str(
             data.get("lastEnd") or "")
     return {
         "subject": effective_subject,
         "state": state,
         "next": next_subject,
+        "nextStart": next_start,
+        "nextEnd": str(data.get("nextEnd") or "").strip(),
         "start": period_start,
         "end": period_end,
         "timeType": data.get("timeType"),
@@ -150,26 +157,46 @@ def _clock_seconds(value):
         return None
 
 
+def _grace_seconds(minutes):
+    try:
+        value = int(minutes)
+    except (TypeError, ValueError):
+        value = 5
+    return max(0, min(30, value)) * 60
+
+
+def _configured_grace(cfg):
+    if not isinstance(cfg, dict):
+        return 5
+    try:
+        return max(0, min(30, int(
+            cfg.get("lesson_period_grace_minutes", 5))))
+    except (TypeError, ValueError):
+        return 5
+
+
 def _window_key(subject, segment, start, end):
     return "%s|%s|%s|%s" % (subject or "", segment or "", start or "", end or "")
 
 
 def describe(max_age=DEFAULT_MAX_AGE, cfg=None, ipc=None):
     """给设置界面用的一行状态说明。"""
+    grace = _configured_grace(cfg)
     use_ipc = bool(isinstance(cfg, dict) and cfg.get("classisland_ipc"))
     if use_ipc:
         live = ipc.raw(max_age) if ipc is not None else None
         if live:
-            return _describe_data(live, "IPC · ")
+            return _describe_data(live, "IPC · ", grace)
         legacy = read_raw(max_age)
         if legacy:
-            return _describe_data(legacy, "IPC 未连接，使用插件快照 · ")
+            return _describe_data(
+                legacy, "IPC 未连接，使用插件快照 · ", grace)
         if ipc is None:
             return "IPC 未启动（保存设置后会启动 helper）"
         return "IPC · %s" % ipc.status_text()
 
     data = read_raw(max_age)
-    return _describe_data(data, "")
+    return _describe_data(data, "", grace)
 
 
 def _select_raw(max_age, cfg, ipc):
@@ -184,7 +211,7 @@ def _select_raw(max_age, cfg, ipc):
     return read_raw(max_age), "plugin"
 
 
-def _describe_data(data, prefix=""):
+def _describe_data(data, prefix="", grace_minutes=5):
     if not data:
         if prefix:
             return prefix + "未连接 ClassIsland"
@@ -196,16 +223,17 @@ def _describe_data(data, prefix=""):
     start = str(data.get("start") or "").strip()
     end = str(data.get("end") or "").strip()
     period = ("，%s–%s" % (start or "?", end or "?")) if (start or end) else ""
-    active = effective(data, source=prefix)
-    if active and active.get("segment") == "break_previous":
-        return "%s课间前半段：沿用「%s」%s" % (
-            prefix, active["subject"], period)
-    if active and active.get("segment") == "break_next":
-        return "%s课间后半段：准备「%s」%s" % (
-            prefix, active["subject"], period)
+    active = effective(data, source=prefix, grace_minutes=grace_minutes)
+    grace = grace_minutes
+    if active and active.get("segment") == "pre_recess":
+        return "%s上一节课后 %d 分钟：沿用「%s」%s" % (
+            prefix, grace, active["subject"], period)
+    if active and active.get("segment") == "pre_class":
+        return "%s下一节课前 %d 分钟：使用「%s」%s" % (
+            prefix, grace, active["subject"], period)
     if active and active.get("segment") == "after_school":
-        return "%s放学后 5 分钟内：沿用「%s」" % (
-            prefix, active["subject"])
+        return "%s最后一节课后 %d 分钟内：沿用「%s」" % (
+            prefix, grace, active["subject"])
     if data.get("onClass") and subject:
         return "%s当前课程：%s（%s%s）" % (
             prefix, subject, state or "OnClass", period)

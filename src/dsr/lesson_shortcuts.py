@@ -10,7 +10,7 @@ import os
 import subprocess
 import threading
 
-from . import paths
+from . import paths, winapi
 
 MAX_SHORTCUTS = 50
 _POWERSHELL = r"""
@@ -50,18 +50,27 @@ class LessonShortcutManager:
         """Remove shortcuts left by a previous process."""
         with self._lock:
             self._created = self._read_manifest()
+            had_links = bool(self._created)
             self._clear_locked()
+            if had_links:
+                winapi.refresh_desktop()
 
     def clear(self):
         with self._lock:
+            had_links = bool(self._created)
             self._clear_locked()
+            if had_links:
+                winapi.refresh_desktop()
 
-    def refresh(self, subject, limit=5):
+    def refresh(self, subject, limit=5, sort_by_modified=False):
         """Replace the current lesson's shortcuts with the newest N files."""
         with self._lock:
+            had_links = bool(self._created)
             self._clear_locked()
             folder = os.path.join(self.desktop, str(subject or "").strip())
             if not subject or not os.path.isdir(folder):
+                if had_links:
+                    winapi.refresh_desktop()
                 return []
             files = []
             try:
@@ -80,17 +89,24 @@ class LessonShortcutManager:
 
             files.sort(key=lambda item: (-item[0], item[1].lower()))
             selected = files[:clamp_count(limit)]
+            if sort_by_modified:
+                # Oldest first and newest last, matching the original files'
+                # ascending modification-date order.
+                selected = list(reversed(selected))
             items = []
             reserved = set()
-            for _mtime, name, target in selected:
+            for mtime, name, target in selected:
                 link = self._link_path(subject, name, reserved)
                 reserved.add(os.path.normcase(link))
                 items.append({
                     "link": link,
                     "target": target,
                     "workdir": folder,
+                    "mtime_ns": mtime,
                 })
             if not items:
+                if had_links:
+                    winapi.refresh_desktop()
                 return []
             try:
                 self._runner(items)
@@ -99,12 +115,27 @@ class LessonShortcutManager:
                 self._created = [item for item in items
                                  if os.path.isfile(item["link"])]
                 self._save_manifest()
+                winapi.refresh_desktop()
                 return list(self._created)
 
             self._created = [item for item in items
                              if os.path.isfile(item["link"])]
+            if sort_by_modified:
+                self._match_shortcut_times()
             self._save_manifest()
+            winapi.refresh_desktop()
             return list(self._created)
+
+    def _match_shortcut_times(self):
+        """Give each .lnk its original file's modified time for shell sorting."""
+        for item in self._created:
+            try:
+                stat = os.stat(item["target"])
+                os.utime(item["link"],
+                         ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            except OSError as exc:
+                self._log("设置快捷方式时间失败：%s（%r）"
+                          % (item.get("link"), exc))
 
     def _link_path(self, subject, filename, reserved):
         stem = filename

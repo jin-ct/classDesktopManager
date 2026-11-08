@@ -15,12 +15,11 @@ from __future__ import annotations
 
 import os
 import queue
-import shutil
 import threading
 import time
 import traceback
 
-from . import config, lesson, paths, usbscan, winapi
+from . import config, fileops, lesson, paths, usbscan, winapi
 from .bubble import BubbleManager
 from .classisland_ipc import ClassIslandIpcClient
 from .desktopwatch import DesktopWatcher
@@ -102,7 +101,13 @@ class App:
         self.watcher = None
         self.dl_watcher = None
         self.downloads = ""
-        self.lesson_ipc = ClassIslandIpcClient(log_fn=_log)
+        self._pending_unlock = []
+        self._pending_unlock_lock = threading.RLock()
+        self._unlock_event = threading.Event()
+        self._unlock_stop = threading.Event()
+        self._unlock_thread = None
+        self.lesson_ipc = ClassIslandIpcClient(
+            log_fn=_log, on_state_change=self._on_classisland_state)
         self.lesson_shortcuts = LessonShortcutManager(
             self.desktop, log_fn=_log)
         self.lesson_shortcuts.clear_stale()
@@ -132,6 +137,7 @@ class App:
         self._start_watcher()
         self._sync_downloads_watcher()
         self._start_detect_worker()
+        self._start_unlock_worker()
         self._start_lesson_shortcut_worker()
         self._sync_classisland_ipc()
         self._sync_autostart()
@@ -232,6 +238,34 @@ class App:
         t.start()
         self._workers.append(t)
 
+    def _on_classisland_state(self, _data):
+        """Any lesson-state update is also a source-file unlock probe."""
+        self._unlock_event.set()
+
+    def _start_unlock_worker(self):
+        if self._unlock_thread and self._unlock_thread.is_alive():
+            return
+        self._unlock_stop.clear()
+        self._unlock_thread = threading.Thread(
+            target=self._unlock_loop, name="dsr-unlock-waiter", daemon=True)
+        self._unlock_thread.start()
+
+    def _unlock_loop(self):
+        while not self._unlock_stop.is_set():
+            self._unlock_event.wait(3.0)
+            self._unlock_event.clear()
+            if self._unlock_stop.is_set():
+                return
+            with self._pending_unlock_lock:
+                pending = list(self._pending_unlock)
+            for record in pending:
+                if self._unlock_stop.is_set():
+                    return
+                try:
+                    self._retry_pending_move(record)
+                except Exception:
+                    _log("等待文件解锁时出错：\n%s" % traceback.format_exc())
+
     def _start_lesson_shortcut_worker(self):
         thread = self._lesson_shortcut_thread
         if thread and thread.is_alive():
@@ -260,17 +294,23 @@ class App:
                 subject = str((info or {}).get("subject") or "")
                 force_refresh = self._lesson_shortcut_refresh.is_set()
                 self._lesson_shortcut_refresh.clear()
-                if subject == (last_subject or "") and not force_refresh:
+                subject_changed = subject != (last_subject or "")
+                if not subject_changed and not force_refresh:
                     continue
                 with self._lesson_shortcut_lock:
-                    self.lesson_shortcuts.clear()
                     self._lesson_shortcut_subject = subject or None
                     last_subject = subject
                     if subject:
                         links = self.lesson_shortcuts.refresh(
-                            subject, self.cfg.get("lesson_shortcut_count", 5))
+                            subject,
+                            self.cfg.get("lesson_shortcut_count", 5),
+                            bool(self.cfg.get("lesson_sort_shortcuts")))
                         _log("课时快捷方式：%s，共 %d 个"
                              % (subject, len(links)))
+                        if subject_changed:
+                            self._show_desktop_reset(subject)
+                    else:
+                        self.lesson_shortcuts.clear()
             except Exception:
                 _log("刷新课时快捷方式失败：\n%s" % traceback.format_exc())
 
@@ -297,6 +337,8 @@ class App:
             if self.dl_watcher:
                 self.dl_watcher.stop()
             self._lesson_shortcut_stop.set()
+            self._unlock_stop.set()
+            self._unlock_event.set()
             self.lesson_shortcuts.clear()
             self.lesson_ipc.stop()
         except Exception:
@@ -566,14 +608,17 @@ class App:
             pass
 
     def _show(self, spec, duration=None, on_action=None, centered=False,
-              overlay=False, corner_override=None):
+              overlay=False, corner_override=None, topmost=True,
+              closable_override=None):
         if not self.bubbles:
             return
         corner = corner_override or self.cfg.get("corner", "br")
         plain = bool(self.cfg.get("disable_personification"))
         spec = plain_spec(spec) if plain else dict(spec)
         spec.setdefault("accent", "#2F855A")
-        if self.cfg.get("hide_dialog_close_button"):
+        if closable_override is not None:
+            spec["closable"] = bool(closable_override)
+        elif self.cfg.get("hide_dialog_close_button"):
             spec["closable"] = False
         else:
             spec.setdefault("closable", True)
@@ -588,7 +633,7 @@ class App:
             try:
                 self.bubbles.show(spec, corner=corner, duration=dur,
                                   on_action=on_action, centered=centered,
-                                  overlay=overlay)
+                                  overlay=overlay, topmost=topmost)
             except Exception:
                 _log(traceback.format_exc())
 
@@ -748,11 +793,160 @@ class App:
         info = lesson.current(cfg=self.cfg, ipc=self.lesson_ipc)
         subject = str((info or {}).get("subject") or "")
         with self._lesson_shortcut_lock:
-            self.lesson_shortcuts.clear()
             if subject:
                 self.lesson_shortcuts.refresh(
-                    subject, self.cfg.get("lesson_shortcut_count", 5))
+                    subject,
+                    self.cfg.get("lesson_shortcut_count", 5),
+                    bool(self.cfg.get("lesson_sort_shortcuts")))
+            else:
+                self.lesson_shortcuts.clear()
             self._lesson_shortcut_subject = subject or None
+
+    def _show_desktop_reset(self, subject):
+        """Short, non-topmost confirmation after a lesson shortcut rebuild."""
+        self._show({
+            "title": "桌面已重置",
+            "body": ["当前科目：%s" % subject,
+                     "课时快捷方式已重新创建并刷新"],
+            "hint": "可以关闭此提醒，桌面仍会保持最新状态",
+            "buttons": [{"id": "dismiss", "text": "知道了",
+                         "kind": "primary"}],
+            "accent": "#2B6CB0",
+            "closable": True,
+        }, duration=8, corner_override="br", topmost=False,
+           closable_override=True)
+
+    def _enqueue_pending_move(self, record):
+        with self._pending_unlock_lock:
+            source_key = os.path.normcase(os.path.abspath(record["src"]))
+            self._pending_unlock = [
+                item for item in self._pending_unlock
+                if os.path.normcase(os.path.abspath(item["src"]))
+                != source_key
+            ]
+            self._pending_unlock.append(record)
+        self._unlock_event.set()
+        _log("等待解锁后删除源文件：%s" % record["src"])
+
+    def _remove_pending_move(self, record):
+        with self._pending_unlock_lock:
+            self._pending_unlock = [
+                item for item in self._pending_unlock if item is not record]
+
+    def _retry_pending_move(self, record):
+        status = fileops.remove_verified_source(
+            record["src"], record["target"])
+        if status == "changed":
+            fileops.copy_replace_verified(record["src"], record["target"])
+            status = fileops.remove_verified_source(
+                record["src"], record["target"])
+        if status not in ("removed", "missing"):
+            return False
+        self._remove_pending_move(record)
+        self._finish_archive(record)
+        return True
+
+    def _finish_archive(self, record):
+        src = record["src"]
+        target = record["target"]
+        subject = record["subject"]
+        auto = bool(record.get("auto"))
+        notify = bool(record.get("notify", True))
+        config.append_history(os.path.basename(target), subject)
+        if self.watcher:
+            self.watcher.rescan()
+        if self.dl_watcher:
+            self.dl_watcher.rescan()
+        self._refresh_active_shortcuts()
+        self._ui(self.refresh_main)
+        _log("已移动：%s -> %s" % (src, target))
+        if not notify:
+            return
+        first_auto = bool(auto and self._claim_first_auto_archive(subject))
+        compact = bool(self.cfg.get("lesson_compact_reminders", True))
+        strong = first_auto or bool(auto and not compact)
+        body = [
+            "文件已移入桌面上对应科目文件夹，但您仍然可在「%s」课时"
+            "通过桌面快捷方式打开" % subject,
+        ]
+        spec = {
+            "title": "归档完成",
+            "body": body,
+            "hint": "文件：%s" % config.short_name(
+                os.path.basename(target), 42),
+            "buttons": [
+                {"id": "open", "text": "打开「%s」" % subject, "kind": "ghost"},
+                {"id": "cancel_archive", "text": "取消归档", "kind": "ghost"},
+                {"id": "dismiss", "text": "完成", "kind": "primary"},
+            ],
+            "accent": "#2F855A",
+        }
+        if first_auto:
+            spec["checkbox"] = {
+                "id": "compact",
+                "text": "下次仅在右下角提醒",
+                "checked": compact,
+            }
+
+        def action(aid, win):
+            if aid == "open":
+                win.begin_close()
+                self.open_subject_folder(subject)
+            elif aid == "cancel_archive":
+                win.begin_close()
+                self._spawn(self._undo_move, target, src, subject)
+            elif aid == "checkbox":
+                box = win.spec.get("checkbox")
+                if isinstance(box, dict):
+                    self.cfg["lesson_compact_reminders"] = bool(
+                        box.get("checked"))
+                    config.save(self.cfg)
+
+        self._show(
+            spec,
+            duration=0 if first_auto else 9,
+            on_action=action,
+            centered=strong,
+            overlay=strong,
+            corner_override="br" if auto and not strong else None,
+        )
+
+    def _show_move_error(self, src, subject, exc):
+        self._show({
+            "title": "没能移过去",
+            "body": ["《%s》" % config.short_name(os.path.basename(src)),
+                     "目标：%s" % subject, "原因：%s" % exc],
+            "hint": "原文件保持不变，可稍后重试",
+            "buttons": [
+                {"id": "open", "text": "打开桌面", "kind": "primary"},
+                {"id": "dismiss", "text": "知道了", "kind": "ghost"},
+            ],
+            "accent": "#C53030",
+        }, duration=16, on_action=lambda aid, win: (
+            win.begin_close(), self.open_desktop())
+            if aid == "open" else None)
+
+    def _stage_move(self, src, subject, origin="", auto=False,
+                    notify=True):
+        target = os.path.join(self.desktop, subject, os.path.basename(src))
+        fileops.copy_replace_verified(src, target)
+        record = {
+            "src": src,
+            "target": target,
+            "subject": subject,
+            "origin": origin,
+            "auto": bool(auto),
+            "notify": bool(notify),
+        }
+        status = fileops.remove_verified_source(src, target)
+        if status == "changed":
+            fileops.copy_replace_verified(src, target)
+            status = fileops.remove_verified_source(src, target)
+        if status in ("removed", "missing"):
+            self._finish_archive(record)
+            return "done"
+        self._enqueue_pending_move(record)
+        return "pending"
 
     def _undo_move(self, target, src, subject):
         if not os.path.isfile(target):
@@ -770,7 +964,14 @@ class App:
             os.makedirs(source_dir, exist_ok=True)
             returned = self._unique_target(
                 source_dir, os.path.basename(target))
-            shutil.move(target, returned)
+            fileops.copy_replace_verified(target, returned)
+            status = fileops.remove_verified_source(target, returned)
+            if status not in ("removed", "missing"):
+                try:
+                    os.remove(returned)
+                except OSError:
+                    pass
+                raise OSError("归档后的文件仍在使用中，请稍后再试")
         except Exception as exc:  # noqa: BLE001
             _log("取消归档失败：%r" % (exc,))
             self._show({
@@ -812,83 +1013,13 @@ class App:
                 "accent": "#B7791F",
             }, duration=8)
             return
-        dst_dir = os.path.join(self.desktop, subject)
         try:
-            os.makedirs(dst_dir, exist_ok=True)
-            target = self._unique_target(dst_dir, os.path.basename(src))
-            shutil.move(src, target)
+            status = self._stage_move(src, subject, origin, auto, notify=True)
         except Exception as e:  # noqa: BLE001
-            _log("移动失败：%r" % (e,))
-            self._show({
-                "title": "没能移过去",
-                "body": ["《%s》" % config.short_name(os.path.basename(src)),
-                         "目标：%s" % subject, "原因：%s" % e],
-                "hint": "可以手动拖进对应文件夹",
-                "buttons": [
-                    {"id": "open", "text": "打开桌面", "kind": "primary"},
-                    {"id": "dismiss", "text": "知道了", "kind": "ghost"},
-                ],
-                "accent": "#C53030",
-            }, duration=16, on_action=lambda aid, win: (
-                win.begin_close(), self.open_desktop())
-                if aid == "open" else None)
+            _log("安全移动失败：%r" % (e,))
+            self._show_move_error(src, subject, e)
             return
-
-        config.append_history(os.path.basename(target), subject)
-        if self.watcher:
-            self.watcher.rescan()
-        if self.dl_watcher:
-            self.dl_watcher.rescan()
-        self._refresh_active_shortcuts()
-        self._ui(self.refresh_main)
-        _log("已移动：%s -> %s" % (src, target))
-        first_auto = bool(auto and self._claim_first_auto_archive(subject))
-        compact = bool(self.cfg.get("lesson_compact_reminders", True))
-        strong = first_auto or bool(auto and not compact)
-        body = [
-            "文件已移入桌面上对应科目文件夹，但您仍然可在「%s」课时"
-            "通过桌面快捷方式打开" % subject,
-        ]
-        spec = {
-            "title": "归档完成",
-            "body": body,
-            "hint": "文件：%s" % config.short_name(os.path.basename(target), 42),
-            "buttons": [
-                {"id": "open", "text": "打开「%s」" % subject, "kind": "ghost"},
-                {"id": "cancel_archive", "text": "取消归档", "kind": "ghost"},
-                {"id": "dismiss", "text": "完成", "kind": "primary"},
-            ],
-            "accent": "#2F855A",
-        }
-        if first_auto:
-            spec["checkbox"] = {
-                "id": "compact",
-                "text": "下次仅在右下角提醒",
-                "checked": compact,
-            }
-
-        def action(aid, win):
-            if aid == "open":
-                win.begin_close()
-                self.open_subject_folder(subject)
-            elif aid == "cancel_archive":
-                win.begin_close()
-                self._spawn(self._undo_move, target, src, subject)
-            elif aid == "checkbox":
-                box = win.spec.get("checkbox")
-                if isinstance(box, dict):
-                    self.cfg["lesson_compact_reminders"] = bool(
-                        box.get("checked"))
-                    config.save(self.cfg)
-
-        self._show(
-            spec,
-            duration=0 if first_auto else 9,
-            on_action=action,
-            centered=strong,
-            overlay=strong,
-            corner_override="br" if auto and not strong else None,
-        )
+        _log("安全移动状态：%s（%s）" % (status, src))
 
     # ============================================================ 立即检测
     def check_now(self):
@@ -997,15 +1128,16 @@ class App:
 
     def _archive_all(self, items):
         done = 0
+        pending = 0
         fail = 0
-        for full, name, subject, _origin in items:
+        for full, name, subject, origin in items:
             try:
-                dst_dir = os.path.join(self.desktop, subject)
-                os.makedirs(dst_dir, exist_ok=True)
-                target = self._unique_target(dst_dir, name)
-                shutil.move(full, target)
-                config.append_history(name, subject)
-                done += 1
+                status = self._stage_move(
+                    full, subject, origin, auto=False, notify=False)
+                if status == "done":
+                    done += 1
+                else:
+                    pending += 1
             except Exception as e:  # noqa: BLE001
                 _log("归档失败 %s：%r" % (name, e))
                 fail += 1
@@ -1015,6 +1147,8 @@ class App:
             self.dl_watcher.rescan()
         self._ui(self.refresh_main)
         body = ["成功归档 %d 个文件" % done]
+        if pending:
+            body.append("有 %d 个文件将在解锁后完成归档" % pending)
         if fail:
             body.append("有 %d 个没能移动" % fail)
         self._show({

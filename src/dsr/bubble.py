@@ -229,7 +229,7 @@ class OverlayWindow:
 # ------------------------------------------------------------------ 窗口
 class BubbleWindow:
     def __init__(self, manager, spec, scale=1.0, corner="br", duration=14.0,
-                 on_action=None, on_closed=None):
+                 on_action=None, on_closed=None, topmost=True):
         self.manager = manager
         self.spec = spec
         self.scale = scale
@@ -237,6 +237,7 @@ class BubbleWindow:
         self.duration = max(0.0, float(duration))
         self.on_action = on_action
         self.on_closed = on_closed
+        self.topmost = bool(topmost)
 
         self.hwnd = None
         self.layout = bubbledraw.build_layout(spec, scale)
@@ -278,8 +279,11 @@ class BubbleWindow:
     def create(self):
         ensure_class()
         hinst = winapi.kernel32.GetModuleHandleW(None)
+        style = STYLE_EX
+        if not self.topmost:
+            style &= ~winapi.WS_EX_TOPMOST
         self.hwnd = user32.CreateWindowExW(
-            STYLE_EX, _CLASS, "科目文件夹提醒", winapi.WS_POPUP,
+            style, _CLASS, "科目文件夹提醒", winapi.WS_POPUP,
             0, 0, self.width, self.height, None, None, hinst, None)
         if not self.hwnd:
             raise OSError("创建气泡窗口失败")
@@ -288,7 +292,10 @@ class BubbleWindow:
         img = bubbledraw.render(self.layout)
         self._paint(img, alpha=0)
         user32.ShowWindow(self.hwnd, winapi.SW_SHOWNOACTIVATE)
-        user32.SetWindowPos(self.hwnd, winapi.HWND_TOPMOST, 0, 0, 0, 0,
+        user32.SetWindowPos(
+            self.hwnd,
+            winapi.HWND_TOPMOST if self.topmost else winapi.HWND_NOTOPMOST,
+            0, 0, 0, 0,
                             winapi.SWP_NOMOVE | winapi.SWP_NOSIZE |
                             winapi.SWP_NOACTIVATE)
         user32.SetTimer(self.hwnd, TIMER_ANIM, 20, None)
@@ -797,7 +804,7 @@ class BubbleManager:
 
     # ---- 对外
     def show(self, spec, corner="br", duration=14.0, on_action=None,
-             centered=False, overlay=False):
+             centered=False, overlay=False, topmost=True):
         if overlay:
             self.close_all()
         while len(self.windows) >= self.max_bubbles:
@@ -808,7 +815,7 @@ class BubbleManager:
         shade = OverlayWindow().create() if overlay else None
         win = BubbleWindow(self, spec, scale=scale, corner=corner,
                            duration=duration, on_action=on_action,
-                           on_closed=self._on_closed)
+                           on_closed=self._on_closed, topmost=topmost)
         win.centered = bool(centered or overlay)
         win.overlay = shade
         try:

@@ -83,6 +83,7 @@ public sealed class LessonBridgeService : IHostedService, IDisposable
                 var onClass = state == TimeState.OnClass
                     && _lessons.IsTimerRunning;
                 var currentItem = _lessons.CurrentTimeLayoutItem;
+                var nextItem = _lessons.NextClassTimeLayoutItem;
                 var start = FormatTime(currentItem?.StartTime);
                 var end = FormatTime(currentItem?.EndTime);
                 if (onClass && subjectName != null)
@@ -104,6 +105,8 @@ public sealed class LessonBridgeService : IHostedService, IDisposable
                     nextSubject = IsUsableSubject(_lessons.NextClassSubject)
                         ? _lessons.NextClassSubject!.Name
                         : null,
+                    nextStart = FormatTime(nextItem?.StartTime),
+                    nextEnd = FormatTime(nextItem?.EndTime),
                     lessonConfirmed = _lessons.IsLessonConfirmed,
                     classPlanEnabled = _lessons.IsClassPlanEnabled,
                     classPlanLoaded = _lessons.IsClassPlanLoaded,

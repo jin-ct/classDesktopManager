@@ -159,6 +159,9 @@ def main():
     check("设置页提供课时快捷方式选项",
           settings.v_lesson_shortcuts.get() is False
           and settings.v_shortcut_count.get() == 5)
+    check("设置页提供快捷方式排序和可调归类窗口",
+          settings.v_lesson_sort.get() is False
+          and settings.v_grace.get() == 5)
     settings.v_sound.set(False)
     settings.show()
     check("再次聚焦不会丢弃未保存草稿", settings.v_sound.get() is False)

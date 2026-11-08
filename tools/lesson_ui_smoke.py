@@ -124,6 +124,21 @@ def main():
     else:
         print("FAIL overlay removed")
         ok = False
+    reset_win = ui.call(lambda: manager.show({
+        "title": "桌面已重置",
+        "body": ["当前科目：数学"],
+        "buttons": [{"id": "dismiss", "text": "知道了",
+                     "kind": "primary"}],
+        "closable": True,
+    }, corner="br", duration=5, topmost=False), timeout=10)
+    style = winapi.user32.GetWindowLongPtrW(reset_win.hwnd,
+                                             winapi.GWL_EXSTYLE)
+    if not (style & winapi.WS_EX_TOPMOST) and reset_win.layout.closable:
+        print("PASS desktop reset bubble non-topmost and closable")
+    else:
+        print("FAIL desktop reset bubble non-topmost and closable")
+        ok = False
+    ui.call(lambda: manager.close_all(), timeout=5)
     ui.stop()
     return 0 if ok else 1
 
