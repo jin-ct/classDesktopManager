@@ -104,6 +104,11 @@ class SettingsWindow:
             "v_shortcut_count": ("lesson_shortcut_count", 5),
             "v_lesson_sort": ("lesson_sort_shortcuts", False),
             "v_grace": ("lesson_period_grace_minutes", 5),
+            "v_ai_enabled": ("ai_enabled", False),
+            "v_ai_url": ("ai_url", ""),
+            "v_ai_model": ("ai_model", ""),
+            "v_ai_key": ("ai_api_key", ""),
+            "v_lesson_ai_verify": ("lesson_ai_verify", False),
         }
         for attr, (key, default) in values.items():
             var = getattr(self, attr, None)
@@ -316,6 +321,28 @@ class SettingsWindow:
         FlatButton(cirow, "刷新状态", self._refresh_ci_label).pack(side="right")
         self._refresh_ci_label()
 
+        # ---- AI 分类建议
+        c_ai = self._card(wrap, "AI 分类建议")
+        self.v_ai_enabled = self._var("ai_enabled")
+        self._check(c_ai, "启用 AI 文件分类建议", self.v_ai_enabled)
+        self._setting_entry(c_ai, "接口 URL", "v_ai_url", "ai_url")
+        self._setting_entry(c_ai, "模型名称", "v_ai_model", "ai_model")
+        self._setting_entry(
+            c_ai, "API 密钥", "v_ai_key", "ai_api_key", secret=True)
+        self.v_lesson_ai_verify = self._var("lesson_ai_verify")
+        self._check(
+            c_ai, "上课时使用 AI 校验当前科目（把握程度需大于 70%）",
+            self.v_lesson_ai_verify)
+        tk.Label(
+            c_ai,
+            text="支持 OpenAI 兼容的 Chat Completions 接口，也兼容以 "
+                 "/responses 结尾的 Responses API。启用后，文件名、来源完整路径"
+                 "和分类名称会发送到所配置的服务；API 密钥保存在本机配置文件中。"
+                 "低把握度时不会自动移动，会回退到普通归档提醒。",
+            bg=CARD, fg=MUTED, font=_font(8), anchor="w", justify="left",
+            wraplength=px(540)).pack(anchor="w", padx=px(14),
+                                      pady=(0, px(12)))
+
         # ---- 关注哪些文件
         c3 = self._card(wrap, "关注哪些文件")
         tk.Label(c3, text="快捷方式（.lnk / .url）和临时文件永远不会提醒。",
@@ -412,6 +439,20 @@ class SettingsWindow:
         else:
             cb.pack(anchor="w", padx=px(14), pady=px(2))
         return cb
+
+    def _setting_entry(self, parent, label, attr, key, secret=False):
+        row = tk.Frame(parent, bg=CARD)
+        row.pack(fill="x", padx=px(14), pady=px(3))
+        tk.Label(row, text=label, bg=CARD, fg=TEXT, font=_font(9),
+                 width=9, anchor="w").pack(side="left")
+        var = self._var(key)
+        setattr(self, attr, var)
+        entry = tk.Entry(
+            row, textvariable=var, show="*" if secret else "",
+            bg=SOFT, fg=TEXT, insertbackground=TEXT, relief="flat",
+            highlightthickness=0, font=_font(9))
+        entry.pack(side="left", fill="x", expand=True, ipady=px(5))
+        return entry
 
     def _on_dur(self, _v):
         self.lbl_dur.configure(text="%d 秒" % self.v_duration.get())
@@ -678,6 +719,11 @@ class SettingsWindow:
         self.v_shortcut_count.set(5)
         self.v_lesson_sort.set(False)
         self.v_grace.set(5)
+        self.v_ai_enabled.set(False)
+        self.v_ai_url.set("")
+        self.v_ai_model.set("")
+        self.v_ai_key.set("")
+        self.v_lesson_ai_verify.set(False)
         self._refresh_ci_label()
         self._refresh_dl_label()
         for k, _l in config.AUTO_KIND_CHOICES:
@@ -686,6 +732,29 @@ class SettingsWindow:
         self._update_personification_ui()
 
     def save(self):
+        ai_url = str(self.v_ai_url.get() or "").strip()
+        ai_model = str(self.v_ai_model.get() or "").strip()
+        if self.v_ai_enabled.get():
+            if not ai_url or not ai_model:
+                messagebox.showerror(
+                    "AI 设置不完整", "启用 AI 时必须填写接口 URL 和模型名称。",
+                    parent=self.win)
+                return
+            if not ai_url.lower().startswith(("http://", "https://")):
+                messagebox.showerror(
+                    "AI 地址无效", "接口 URL 必须以 http:// 或 https:// 开头。",
+                    parent=self.win)
+                return
+        if self.v_lesson_ai_verify.get() and not (
+                self.v_ai_enabled.get()
+                and self.v_lesson.get()
+                and self.v_lesson_auto.get()):
+            messagebox.showerror(
+                "AI 课程校验设置不完整",
+                "使用 AI 校验当前科目需要同时开启 AI、ClassIsland 科目建议"
+                "和上课时直接归档。",
+                parent=self.win)
+            return
         cfg = self.app.cfg
         cfg["autostart"] = bool(self.v_autostart.get())
         cfg["start_minimized"] = bool(self.v_start_min.get())
@@ -724,6 +793,11 @@ class SettingsWindow:
         except (TypeError, ValueError, tk.TclError):
             grace_minutes = 5
         cfg["lesson_period_grace_minutes"] = max(0, min(30, grace_minutes))
+        cfg["ai_enabled"] = bool(self.v_ai_enabled.get())
+        cfg["ai_url"] = ai_url
+        cfg["ai_model"] = ai_model
+        cfg["ai_api_key"] = str(self.v_ai_key.get() or "").strip()
+        cfg["lesson_ai_verify"] = bool(self.v_lesson_ai_verify.get())
         cfg["subjects"] = self.cfg.get("subjects", [])
         cfg["first_run"] = False
         ok, err = config.save(cfg)

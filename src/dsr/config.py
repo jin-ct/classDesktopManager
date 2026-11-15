@@ -141,6 +141,11 @@ DEFAULTS = {
     "lesson_compact_reminders": True,  # 首次强提醒后，后续只在角落提醒
     "lesson_reminder_behavior_version": 2,
     "lesson_first_archive_subjects": [],  # 已完成首次自动归档强提醒的科目
+    "ai_enabled": False,
+    "ai_url": "",
+    "ai_model": "",
+    "ai_api_key": "",
+    "lesson_ai_verify": False,
     "force_archive": False,         # 强制归档：去掉「稍后处理」和关闭键
     "hide_dialog_close_button": False,  # 所有提醒对话框不显示右上角关闭键
 }

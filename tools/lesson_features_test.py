@@ -16,7 +16,8 @@ from datetime import datetime
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
-from dsr import bubbledraw, config, fileops, lesson, paths, winapi  # noqa: E402
+from dsr import (ai_suggest, bubbledraw, config, fileops, lesson, paths,
+                 winapi)  # noqa: E402
 from dsr.app import App  # noqa: E402
 from dsr.lesson_shortcuts import LessonShortcutManager  # noqa: E402
 
@@ -206,6 +207,10 @@ def main():
         app._pending_unlock = []
         app._pending_unlock_lock = threading.RLock()
         app._unlock_event = threading.Event()
+        app._ai_lesson_lock = threading.RLock()
+        app._ai_lesson_choices = {}
+        app._ai_lesson_pending = {}
+        app._ai_lesson_asking = {"lesson-1"}
         shortcut_refreshes = []
         app._refresh_active_shortcuts = lambda: shortcut_refreshes.append(True)
 
@@ -292,6 +297,55 @@ def main():
               and completed["topmost"] is False
               and completed["closable_override"] is True
               and not completed["centered"] and not completed["overlay"])
+        app._show_ai_lesson_choice(
+            "lesson-1", "数学", "英语", 88)
+        button_ids = [button["id"] for button in
+                      completed["spec"]["buttons"]]
+        primary_ids = [button["id"] for button in
+                       completed["spec"]["buttons"]
+                       if button["kind"] == "primary"]
+        prompt_text = " ".join(
+            [completed["spec"]["title"], completed["spec"]["hint"]]
+            + list(completed["spec"]["body"]))
+        check("AI 高把握度提示提供三个科目选项",
+              button_ids == ["ai_none", "lesson_schedule", "lesson_ai"]
+              and primary_ids == ["lesson_schedule", "lesson_ai"],
+              repr(button_ids))
+        check("AI 科目提示使用强提醒且不提及文件移动",
+              completed["centered"] and completed["overlay"]
+              and completed["closable_override"] is False
+              and "文件" not in prompt_text and "移动" not in prompt_text)
+
+        class PromptWindow:
+            def begin_close(self):
+                pass
+
+        completed["on_action"]("lesson_ai", PromptWindow())
+        check("AI 科目选择会应用到整节课",
+              app._ai_lesson_choices["lesson-1"] == "英语")
+        app._ai_lesson_pending["lesson-2"] = [{
+            "path": os.path.join(desktop, "低把握度.pdf"),
+            "size": 1,
+            "kind": "office",
+            "origin": "桌面",
+            "reason": "",
+            "schedule_subject": "数学",
+        }]
+        app._ai_lesson_asking.add("lesson-2")
+
+        class LowConfidenceAI:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def suggest(self, *_args, **_kwargs):
+                return {"subject": "英语", "confidence": 70}
+
+        old_ai_client = ai_suggest.AIClient
+        ai_suggest.AIClient = LowConfidenceAI
+        app._request_ai_lesson_check("lesson-2", "数学")
+        ai_suggest.AIClient = old_ai_client
+        check("AI 把握程度必须严格大于 70%",
+              app._ai_lesson_choices["lesson-2"] is None)
         fileops.remove_verified_source = old_remove_verified
     finally:
         shutil.rmtree(temp, ignore_errors=True)

@@ -185,6 +185,12 @@ def main():
     check("设置页提供快捷方式排序和可调归类窗口",
           settings.v_lesson_sort.get() is False
           and settings.v_grace.get() == 5)
+    check("设置页提供 AI 地址、模型、密钥和课程校验",
+          settings.v_ai_enabled.get() is False
+          and settings.v_ai_url.get() == ""
+          and settings.v_ai_model.get() == ""
+          and settings.v_ai_key.get() == ""
+          and settings.v_lesson_ai_verify.get() is False)
     settings.v_sound.set(False)
     settings.show()
     check("再次聚焦不会丢弃未保存草稿", settings.v_sound.get() is False)

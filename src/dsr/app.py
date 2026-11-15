@@ -19,7 +19,7 @@ import threading
 import time
 import traceback
 
-from . import config, fileops, lesson, paths, usbscan, winapi
+from . import ai_suggest, config, fileops, lesson, paths, usbscan, winapi
 from .bubble import BubbleManager
 from .classisland_ipc import ClassIslandIpcClient
 from .desktopwatch import DesktopWatcher
@@ -28,6 +28,7 @@ from .tray import TrayIcon
 from .uithread import UiThread
 
 CORNERS = {"br": "右下角", "bl": "左下角", "tr": "右上角", "tl": "左上角"}
+AI_LESSON_CONFIDENCE = 70
 
 PLAIN_COPY = {
     "老师好呀，发现一个新文件": "发现新文件",
@@ -117,6 +118,10 @@ class App:
         self._lesson_shortcut_subject = None
         self._lesson_shortcut_lock = threading.RLock()
         self._lesson_first_lock = threading.RLock()
+        self._ai_lesson_lock = threading.RLock()
+        self._ai_lesson_choices = {}
+        self._ai_lesson_pending = {}
+        self._ai_lesson_asking = set()
 
         self.main_window = None
         self.settings_window = None
@@ -544,9 +549,11 @@ class App:
 
         # ClassIsland 联动：正在上的课优先于文件名推断
         lesson_subject = None
+        lesson_info = None
         if self.cfg.get("classisland_enabled"):
             info = lesson.current(cfg=self.cfg, ipc=self.lesson_ipc)
             if info:
+                lesson_info = info
                 lesson_subject = info["subject"]
                 subject = lesson_subject
                 reason = "来自 ClassIsland 当前课程"
@@ -569,9 +576,15 @@ class App:
         origin = ("U 盘 %s" % src_drive.rstrip("\\")) if from_usb else source
         if (lesson_subject and scoped
                 and self.cfg.get("classisland_auto")):
+            if self._route_ai_lesson_check(
+                    path, size, kind, origin, reason, lesson_info):
+                return
             _log("自动归档：%s（来源 %s）→ %s（ClassIsland 当前课程）"
                  % (name, origin, subject))
             self._spawn(self._move_file, path, subject, origin, True)
+            return
+        if self._route_ai_file_suggestion(
+                path, size, kind, origin, subject, reason, ask):
             return
         if subject:
             _log("提醒：%s（来源 %s，建议 %s）" % (name, origin, subject))
@@ -582,6 +595,187 @@ class App:
             self._show_ask_bubble(path, size, origin, kind)
         else:
             _log("忽略（无明确科目特征）：%s" % name)
+
+    # ---------------------------------------------------- AI 课程校验
+    def _ai_lesson_enabled(self):
+        return bool(self.cfg.get("ai_enabled")
+                    and self.cfg.get("lesson_ai_verify"))
+
+    def _route_ai_lesson_check(self, path, size, kind, origin, reason,
+                               info):
+        """Return True when AI lesson validation owns this file."""
+        if (not self._ai_lesson_enabled()
+                or not info
+                or info.get("segment") != "class"):
+            return False
+        key = str(info.get("window") or info.get("start") or "")
+        schedule_subject = str(info.get("subject") or "")
+        record = {
+            "path": path,
+            "size": size,
+            "kind": kind,
+            "origin": origin,
+            "reason": reason,
+            "schedule_subject": schedule_subject,
+        }
+        show_as_manual = False
+        with self._ai_lesson_lock:
+            if key in self._ai_lesson_choices:
+                choice = self._ai_lesson_choices[key]
+                if choice:
+                    self._spawn(self._move_file, path, choice, origin, True)
+                else:
+                    show_as_manual = True
+                first = False
+            else:
+                self._ai_lesson_pending.setdefault(key, []).append(record)
+                first = key not in self._ai_lesson_asking
+                if first:
+                    self._ai_lesson_asking.add(key)
+                choice = None
+        if show_as_manual:
+            self._show_file_bubble(
+                path, size, schedule_subject, reason, origin, kind)
+        elif first:
+            _log("AI 课程校验：等待 %s 的分类结果" % os.path.basename(path))
+            self._spawn(
+                self._request_ai_lesson_check, key, schedule_subject)
+        return True
+
+    def _request_ai_lesson_check(self, lesson_key, schedule_subject):
+        client = ai_suggest.AIClient(
+            self.cfg.get("ai_url"), self.cfg.get("ai_model"),
+            self.cfg.get("ai_api_key"))
+        with self._ai_lesson_lock:
+            pending = list(self._ai_lesson_pending.get(lesson_key) or [])
+        if not pending:
+            with self._ai_lesson_lock:
+                self._ai_lesson_asking.discard(lesson_key)
+            return
+        first = pending[0]
+        try:
+            result = client.suggest(
+                os.path.basename(first["path"]),
+                os.path.abspath(first["path"]),
+                config.subject_names(self.cfg),
+            )
+        except Exception as exc:  # noqa: BLE001
+            _log("AI 分类请求失败：%r" % (exc,))
+            result = None
+        if result and result["confidence"] > AI_LESSON_CONFIDENCE:
+            self._show_ai_lesson_choice(
+                lesson_key, schedule_subject, result["subject"],
+                result["confidence"])
+            return
+        _log("AI 分类把握度不足或失败，回退到普通提醒：%r" % (result,))
+        self._fallback_ai_lesson(lesson_key)
+
+    def _show_ai_lesson_choice(self, lesson_key, schedule_subject,
+                               ai_subject, confidence):
+        with self._ai_lesson_lock:
+            if (lesson_key in self._ai_lesson_choices
+                    or lesson_key not in self._ai_lesson_asking):
+                return
+        spec = {
+            "title": "确认本节课科目",
+            "body": ["请选择本节课使用的科目。"],
+            "hint": "AI 建议：%s · 把握程度 %d%%" % (
+                ai_subject, round(confidence)),
+            "buttons": [
+                {"id": "ai_none", "text": "都不是", "kind": "ghost"},
+                {"id": "lesson_schedule",
+                 "text": "课表：%s" % schedule_subject, "kind": "primary"},
+                {"id": "lesson_ai",
+                 "text": "AI：%s" % ai_subject, "kind": "primary"},
+            ],
+            "accent": "#2B6CB0",
+        }
+
+        def action(aid, win):
+            if aid == "lesson_schedule":
+                choice = schedule_subject
+            elif aid == "lesson_ai":
+                choice = ai_subject
+            elif aid == "ai_none":
+                choice = None
+            else:
+                return
+            win.begin_close()
+            self._apply_ai_lesson_choice(lesson_key, choice)
+
+        self._show(
+            spec, duration=0, on_action=action, centered=True,
+            overlay=True, closable_override=False)
+
+    def _apply_ai_lesson_choice(self, lesson_key, choice):
+        with self._ai_lesson_lock:
+            pending = self._ai_lesson_pending.pop(lesson_key, [])
+            self._ai_lesson_choices[lesson_key] = choice or None
+            self._ai_lesson_asking.discard(lesson_key)
+            if len(self._ai_lesson_choices) > 30:
+                for old_key in list(self._ai_lesson_choices)[:-20]:
+                    self._ai_lesson_choices.pop(old_key, None)
+        _log("AI 课程校验选择：%s -> %s"
+             % (lesson_key, choice or "本节课不自动移动"))
+        for record in pending:
+            if choice:
+                self._spawn(
+                    self._move_file, record["path"], choice,
+                    record["origin"], True)
+            else:
+                self._show_ask_bubble(
+                    record["path"], record["size"], record["origin"],
+                    record["kind"])
+
+    def _fallback_ai_lesson(self, lesson_key):
+        with self._ai_lesson_lock:
+            pending = self._ai_lesson_pending.pop(lesson_key, [])
+            self._ai_lesson_choices[lesson_key] = None
+            self._ai_lesson_asking.discard(lesson_key)
+        for record in pending:
+            self._show_file_bubble(
+                record["path"], record["size"],
+                record["schedule_subject"],
+                "AI 把握度不足，请手动确认", record["origin"],
+                record["kind"])
+
+    def _route_ai_file_suggestion(self, path, size, kind, origin,
+                                  fallback_subject, fallback_reason, ask):
+        """Return True when an asynchronous AI suggestion owns the file."""
+        if not self.cfg.get("ai_enabled"):
+            return False
+        self._spawn(
+            self._request_ai_file_suggestion,
+            path, size, kind, origin, fallback_subject,
+            fallback_reason, ask)
+        return True
+
+    def _request_ai_file_suggestion(self, path, size, kind, origin,
+                                    fallback_subject, fallback_reason,
+                                    ask):
+        try:
+            result = ai_suggest.AIClient(
+                self.cfg.get("ai_url"), self.cfg.get("ai_model"),
+                self.cfg.get("ai_api_key")).suggest(
+                    os.path.basename(path), os.path.abspath(path),
+                    config.subject_names(self.cfg))
+        except Exception as exc:  # noqa: BLE001
+            _log("AI 文件建议请求失败：%r" % (exc,))
+            result = None
+        if result:
+            reason = "AI 建议 · 把握程度 %d%%" % round(
+                result["confidence"])
+            self._show_file_bubble(
+                path, size, result["subject"], reason, origin, kind)
+            return
+        if fallback_subject:
+            self._show_file_bubble(
+                path, size, fallback_subject, fallback_reason, origin, kind)
+        elif ask:
+            self._show_ask_bubble(path, size, origin, kind)
+        else:
+            _log("AI 无有效建议，且没有可用的本地分类：%s"
+                 % os.path.basename(path))
 
     # ============================================================ 气泡
     def _character_path(self):
