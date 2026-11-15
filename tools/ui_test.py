@@ -185,6 +185,8 @@ def main():
     check("设置页提供快捷方式排序和可调归类窗口",
           settings.v_lesson_sort.get() is False
           and settings.v_grace.get() == 5)
+    check("设置页提供管理员软链接选项",
+          settings.v_symlink.get() is False)
     check("设置页提供 AI 地址、模型、密钥和课程校验",
           settings.v_ai_enabled.get() is False
           and settings.v_ai_url.get() == ""

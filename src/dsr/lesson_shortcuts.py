@@ -10,7 +10,7 @@ import os
 import subprocess
 import threading
 
-from . import paths, winapi
+from . import desktopview, paths, winapi
 
 MAX_SHORTCUTS = 50
 _POWERSHELL = r"""
@@ -38,11 +38,13 @@ class LessonShortcutManager:
     """Owns only the .lnk files it created and can remove them exactly."""
 
     def __init__(self, desktop, manifest_path=None, log_fn=None,
-                 runner=None):
+                 runner=None, use_symlinks=False, symlinker=None):
         self.desktop = os.path.abspath(desktop)
         self.manifest_path = manifest_path or paths.lesson_shortcuts_path()
         self._log = log_fn or (lambda _message: None)
         self._runner = runner or self._run_powershell
+        self._symlinker = symlinker or os.symlink
+        self.use_symlinks = bool(use_symlinks)
         self._lock = threading.RLock()
         self._created = []
 
@@ -103,13 +105,18 @@ class LessonShortcutManager:
                     "target": target,
                     "workdir": folder,
                     "mtime_ns": mtime,
+                    "link_type": "symlink" if self.use_symlinks
+                    else "shortcut",
                 })
             if not items:
                 if had_links:
                     winapi.refresh_desktop()
                 return []
             try:
-                self._runner(items)
+                if self.use_symlinks:
+                    self._create_symlinks(items)
+                else:
+                    self._runner(items)
             except Exception as exc:  # noqa: BLE001
                 self._log("创建课时快捷方式失败：%r" % (exc,))
                 self._created = [item for item in items
@@ -124,6 +131,9 @@ class LessonShortcutManager:
                 self._match_shortcut_times()
             self._save_manifest()
             winapi.refresh_desktop()
+            if sort_by_modified:
+                if not desktopview.sort_desktop_by_modified(ascending=True):
+                    self._log("无法通过 Shell 视图设置桌面修改日期排序")
             return list(self._created)
 
     def _match_shortcut_times(self):
@@ -132,8 +142,9 @@ class LessonShortcutManager:
             try:
                 stat = os.stat(item["target"])
                 os.utime(item["link"],
-                         ns=(stat.st_atime_ns, stat.st_mtime_ns))
-            except OSError as exc:
+                         ns=(stat.st_atime_ns, stat.st_mtime_ns),
+                         follow_symlinks=False)
+            except Exception as exc:
                 self._log("设置快捷方式时间失败：%s（%r）"
                           % (item.get("link"), exc))
 
@@ -143,29 +154,39 @@ class LessonShortcutManager:
         if len(stem) > budget:
             keep = budget - 1
             stem = stem[:keep] + "…"
-        base = stem + ".lnk"
+        base = stem if self.use_symlinks else stem + ".lnk"
         candidate = os.path.join(self.desktop, base)
         index = 2
-        while os.path.exists(candidate) or os.path.normcase(candidate) in reserved:
-            suffix = " (%d).lnk" % index
+        while (os.path.lexists(candidate)
+               or os.path.normcase(candidate) in reserved):
+            if self.use_symlinks:
+                root, ext = os.path.splitext(stem)
+                suffix = " (%d)%s" % (index, ext)
+                name = root
+            else:
+                suffix = " (%d).lnk" % index
+                name = stem
             candidate = os.path.join(
-                self.desktop, stem[:max(1, 235 - len(suffix) - len(
+                self.desktop, name[:max(1, 235 - len(suffix) - len(
                     self.desktop))] + suffix)
             index += 1
         return candidate
 
-    def _owned_link(self, link):
+    def _owned_link(self, link, link_type=None):
         try:
             parent = os.path.dirname(os.path.abspath(link))
-            return (parent == self.desktop
-                    and str(link).lower().endswith(".lnk"))
+            if parent != self.desktop:
+                return False
+            if link_type == "symlink":
+                return os.path.islink(link)
+            return str(link).lower().endswith(".lnk")
         except Exception:
             return False
 
     def _clear_locked(self):
         for item in self._created:
             link = str(item.get("link") or "")
-            if not self._owned_link(link):
+            if not self._owned_link(link, item.get("link_type")):
                 continue
             try:
                 if os.path.isfile(link):
@@ -194,6 +215,11 @@ class LessonShortcutManager:
             os.replace(tmp, self.manifest_path)
         except Exception as exc:  # noqa: BLE001
             self._log("保存课时快捷方式清单失败：%r" % (exc,))
+
+    def _create_symlinks(self, items):
+        for item in items:
+            self._symlinker(item["target"], item["link"],
+                            target_is_directory=False)
 
     @staticmethod
     def _run_powershell(items):

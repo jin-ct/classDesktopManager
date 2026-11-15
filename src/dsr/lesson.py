@@ -82,6 +82,16 @@ def effective(data, source=None, now=None, grace_minutes=5):
     if data.get("onClass"):
         effective_subject = subject
         segment = "class"
+    elif state_key in ("onclass", "prepareonclass"):
+        # At the start of a school day ClassIsland can already select the
+        # upcoming class item while its timer is not running yet. The
+        # dedicated PrepareOnClass state is used for this case.
+        start_s = _clock_seconds(start)
+        grace = _grace_seconds(grace_minutes)
+        if (start_s is not None and now_seconds < start_s
+                and start_s - now_seconds <= grace):
+            effective_subject = subject
+            segment = "pre_class"
     elif "break" in state_key:
         grace = _grace_seconds(grace_minutes)
         last_end = _clock_seconds(

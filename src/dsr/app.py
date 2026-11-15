@@ -110,7 +110,8 @@ class App:
         self.lesson_ipc = ClassIslandIpcClient(
             log_fn=_log, on_state_change=self._on_classisland_state)
         self.lesson_shortcuts = LessonShortcutManager(
-            self.desktop, log_fn=_log)
+            self.desktop, log_fn=_log,
+            use_symlinks=bool(self.cfg.get("lesson_use_symlinks")))
         self.lesson_shortcuts.clear_stale()
         self._lesson_shortcut_stop = threading.Event()
         self._lesson_shortcut_refresh = threading.Event()
@@ -146,6 +147,17 @@ class App:
         self._start_lesson_shortcut_worker()
         self._sync_classisland_ipc()
         self._sync_autostart()
+        if (self.cfg.get("lesson_use_symlinks")
+                and not winapi.is_admin()):
+            _log("软链接模式需要管理员权限，当前未提升")
+            self.root.after(1200, lambda: self._show({
+                "title": "软链接需要管理员权限",
+                "body": ["当前进程没有管理员权限，课时软链接已暂停创建。"],
+                "hint": "请重新保存软链接设置，通过任务计划程序重启软件",
+                "buttons": [{"id": "dismiss", "text": "知道了",
+                             "kind": "primary"}],
+                "accent": "#B7791F",
+            }, duration=10))
         self.root.after(120, self._pump_ui)
 
     def _sync_classisland_ipc(self):
@@ -288,7 +300,9 @@ class App:
             try:
                 enabled = (not bool(self.cfg.get("paused"))
                            and bool(self.cfg.get("classisland_enabled"))
-                           and bool(self.cfg.get("lesson_shortcuts")))
+                           and bool(self.cfg.get("lesson_shortcuts"))
+                           and (not self.lesson_shortcuts.use_symlinks
+                                or winapi.is_admin()))
                 if not enabled:
                     if last_subject is not None:
                         self.lesson_shortcuts.clear()
@@ -321,6 +335,16 @@ class App:
 
     def _sync_autostart(self):
         """让注册表状态与配置一致。"""
+        if self.cfg.get("lesson_use_symlinks"):
+            cur = winapi.get_autostart_command()
+            if cur:
+                winapi.set_autostart(False)
+            if (self.cfg.get("autostart")
+                    and not winapi.scheduled_task_exists()):
+                _log("软链接已启用，但管理员任务计划尚未注册")
+            return
+        if winapi.scheduled_task_exists():
+            winapi.remove_elevated_task()
         want = bool(self.cfg.get("autostart"))
         cur = winapi.get_autostart_command()
         if want and not cur:
@@ -329,6 +353,17 @@ class App:
                 _log("设置开机自启动失败：%s" % err)
         elif not want and cur:
             winapi.set_autostart(False)
+
+    def configure_symlink_task(self, enabled, autostart):
+        if enabled:
+            return winapi.ensure_elevated_task(bool(autostart))
+        return winapi.remove_elevated_task()
+
+    def restart_with_elevated_task(self):
+        if not winapi.start_elevated_task_later(2):
+            return False
+        self.root.after(800, self.shutdown)
+        return True
 
     # =============================================================== 关闭
     def shutdown(self):
@@ -483,6 +518,8 @@ class App:
         if not self.cfg.get("lesson_shortcuts"):
             self.lesson_shortcuts.clear()
             self._lesson_shortcut_subject = None
+        self.lesson_shortcuts.use_symlinks = bool(
+            self.cfg.get("lesson_use_symlinks"))
         self._lesson_shortcut_refresh.set()
         self._start_lesson_shortcut_worker()
         if self.watcher:
@@ -982,7 +1019,9 @@ class App:
 
     def _refresh_active_shortcuts(self):
         if not (self.cfg.get("classisland_enabled")
-                and self.cfg.get("lesson_shortcuts")):
+                and self.cfg.get("lesson_shortcuts")
+                and (not self.lesson_shortcuts.use_symlinks
+                     or winapi.is_admin())):
             return
         info = lesson.current(cfg=self.cfg, ipc=self.lesson_ipc)
         subject = str((info or {}).get("subject") or "")

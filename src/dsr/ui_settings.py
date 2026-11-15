@@ -103,6 +103,7 @@ class SettingsWindow:
             "v_lesson_shortcuts": ("lesson_shortcuts", False),
             "v_shortcut_count": ("lesson_shortcut_count", 5),
             "v_lesson_sort": ("lesson_sort_shortcuts", False),
+            "v_symlink": ("lesson_use_symlinks", False),
             "v_grace": ("lesson_period_grace_minutes", 5),
             "v_ai_enabled": ("ai_enabled", False),
             "v_ai_url": ("ai_url", ""),
@@ -284,6 +285,18 @@ class SettingsWindow:
         self._check(
             c_ci, "快捷方式创建后按修改日期排序（新日期在后）",
             self.v_lesson_sort)
+        self.v_symlink = self._var("lesson_use_symlinks")
+        self._check(
+            c_ci, "创建软链接而不是快捷方式（需要管理员权限）",
+            self.v_symlink)
+        tk.Label(
+            c_ci,
+            text="开启后会注册最高权限的任务计划项，并通过它重启软件。首次配置"
+                 "若权限不足可能显示一次 UAC；之后开机启动和重启均由任务计划"
+                 "程序执行。软链接需要与目标文件位于同一卷。",
+            bg=CARD, fg=MUTED, font=_font(8), anchor="w", justify="left",
+            wraplength=px(540)).pack(anchor="w", padx=px(14),
+                                      pady=(0, px(6)))
         grace_row = tk.Frame(c_ci, bg=CARD)
         grace_row.pack(fill="x", padx=px(14), pady=(px(2), px(4)))
         tk.Label(grace_row, text="每节课前 / 课后归类窗口", bg=CARD,
@@ -718,6 +731,7 @@ class SettingsWindow:
         self.v_lesson_shortcuts.set(False)
         self.v_shortcut_count.set(5)
         self.v_lesson_sort.set(False)
+        self.v_symlink.set(False)
         self.v_grace.set(5)
         self.v_ai_enabled.set(False)
         self.v_ai_url.set("")
@@ -755,6 +769,30 @@ class SettingsWindow:
                 "和上课时直接归档。",
                 parent=self.win)
             return
+        wants_symlink = bool(self.v_symlink.get())
+        previous_symlink = bool(self.app.cfg.get("lesson_use_symlinks"))
+        restart_required = (wants_symlink and not previous_symlink
+                            and not winapi.is_admin())
+        task_sync = (wants_symlink and (
+            not previous_symlink
+            or bool(self.v_autostart.get())
+            != bool(self.app.cfg.get("autostart"))
+            or not winapi.scheduled_task_exists()))
+        if task_sync:
+            ok, err = self.app.configure_symlink_task(
+                True, bool(self.v_autostart.get()))
+            if not ok:
+                messagebox.showerror(
+                    "无法配置管理员启动",
+                    "任务计划程序配置失败：%s\n\n可以取消“创建软链接”后保存。"
+                    % err, parent=self.win)
+                return
+        elif previous_symlink and not wants_symlink:
+            ok, err = self.app.configure_symlink_task(False, False)
+            if not ok:
+                messagebox.showerror(
+                    "任务计划清理失败", err, parent=self.win)
+                return
         cfg = self.app.cfg
         cfg["autostart"] = bool(self.v_autostart.get())
         cfg["start_minimized"] = bool(self.v_start_min.get())
@@ -783,6 +821,7 @@ class SettingsWindow:
         cfg["classisland_ipc"] = bool(self.v_lesson_ipc.get())
         cfg["lesson_shortcuts"] = bool(self.v_lesson_shortcuts.get())
         cfg["lesson_sort_shortcuts"] = bool(self.v_lesson_sort.get())
+        cfg["lesson_use_symlinks"] = wants_symlink
         try:
             shortcut_count = int(self.v_shortcut_count.get())
         except (TypeError, ValueError, tk.TclError):
@@ -805,6 +844,13 @@ class SettingsWindow:
             messagebox.showerror("保存失败", err, parent=self.win)
             return
         self.app.apply_config(cfg)
+        if restart_required:
+            if not self.app.restart_with_elevated_task():
+                messagebox.showwarning(
+                    "需要手动重启",
+                    "任务计划已配置，但自动重启失败。请退出软件后从任务计划"
+                    "程序运行“classDesktopManager-Elevated”。",
+                    parent=self.win)
         self.app._show({
             "title": "设置已保存",
             "body": ["开机自启动：%s" % ("已开启" if cfg["autostart"] else "已关闭"),

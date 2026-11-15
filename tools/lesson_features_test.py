@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -16,8 +17,8 @@ from datetime import datetime
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
-from dsr import (ai_suggest, bubbledraw, config, fileops, lesson, paths,
-                 winapi)  # noqa: E402
+from dsr import (ai_suggest, bubbledraw, config, desktopview, fileops,
+                 lesson, lesson_shortcuts, paths, winapi)  # noqa: E402
 from dsr.app import App  # noqa: E402
 from dsr.lesson_shortcuts import LessonShortcutManager  # noqa: E402
 
@@ -42,6 +43,30 @@ def main():
     check("快捷方式排序默认关闭且课前课后窗口为 5 分钟",
           config.DEFAULTS["lesson_sort_shortcuts"] is False
           and config.DEFAULTS["lesson_period_grace_minutes"] == 5)
+    check("软链接模式默认关闭", config.DEFAULTS["lesson_use_symlinks"] is False)
+    task_script = winapi._task_script()
+    task_exe, task_args = winapi.build_launch_parts("--tray")
+    check("管理员任务计划使用最高权限和交互式登录",
+          "-RunLevel Highest" in task_script
+          and "-AtLogOn" in task_script and bool(task_exe)
+          and "--tray" in task_args)
+    with tempfile.TemporaryDirectory(prefix="dsr_task_script_") as task_temp:
+        task_file = os.path.join(task_temp, "task.ps1")
+        with open(task_file, "w", encoding="utf-8-sig") as handle:
+            handle.write(task_script)
+        parser = (
+            "$errors=$null; "
+            "[System.Management.Automation.Language.Parser]::ParseFile("
+            "$env:DSR_PS_FILE,[ref]$null,[ref]$errors)|Out-Null; "
+            "if ($errors.Count) { $errors | Write-Error; exit 1 }")
+        parse_env = dict(os.environ)
+        parse_env["DSR_PS_FILE"] = task_file
+        parsed = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", parser],
+            env=parse_env, capture_output=True, text=True, timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        check("任务计划 PowerShell 脚本语法有效",
+              parsed.returncode == 0, parsed.stderr[:200])
     check("下次角落提醒默认勾选",
           config.DEFAULTS["lesson_compact_reminders"] is True)
 
@@ -63,6 +88,18 @@ def main():
           repr(got))
     got = lesson.effective(dict(base, onClass=False), now=at(10, 20))
     check("计时停止后不会继续使用旧课程", got is None, repr(got))
+    first_class = dict(base, state="PrepareOnClass", onClass=False,
+                       start="13:00:00", end="13:40:00")
+    afternoon_got = lesson.effective(
+        first_class, now=at(12, 58), grace_minutes=5)
+    morning_got = lesson.effective(
+        dict(first_class, start="08:00:00", end="08:40:00"),
+        now=at(7, 58), grace_minutes=5)
+    check("刚开机时上午/下午第一节前五分钟可识别",
+          afternoon_got and morning_got
+          and afternoon_got["segment"] == "pre_class"
+          and morning_got["segment"] == "pre_class",
+          repr((morning_got, afternoon_got)))
 
     recess = dict(base, state="OnBreakingTime", onClass=False,
                   subject=None, start="10:40:00", end="10:50:00")
@@ -136,8 +173,12 @@ def main():
         manager = LessonShortcutManager(
             desktop, manifest_path=manifest, runner=fake_linker)
         desktop_refreshes = []
+        desktop_sorts = []
         old_refresh_desktop = winapi.refresh_desktop
+        old_sort_desktop = desktopview.sort_desktop_by_modified
         winapi.refresh_desktop = lambda: desktop_refreshes.append(True)
+        desktopview.sort_desktop_by_modified = lambda ascending=True: (
+            desktop_sorts.append(ascending) or True)
         links = manager.refresh("数学", 2)
         names = [os.path.basename(item["link"]) for item in links]
         check("快捷方式按修改日期倒序取前 N 个",
@@ -160,6 +201,33 @@ def main():
         check("快捷方式顺序与原文件时间顺序一致",
               [os.path.basename(item["target"]) for item in links]
               == ["middle.pdf", "new.pdf"])
+        check("排序选项会调用桌面 Shell 修改日期排序",
+              desktop_sorts == [True], repr(desktop_sorts))
+
+        symlink_calls = []
+
+        def fake_symlink(target, link, target_is_directory=False):
+            symlink_calls.append((target, link, target_is_directory))
+            with open(link, "wb") as handle:
+                handle.write(b"fake symlink")
+
+        symlink_manager = LessonShortcutManager(
+            desktop, manifest_path=os.path.join(temp, "symlinks.json"),
+            use_symlinks=True, symlinker=fake_symlink)
+        symlink_links = symlink_manager.refresh(
+            "数学", 2, sort_by_modified=True)
+        symlink_names = [
+            os.path.basename(item["link"]) for item in symlink_links]
+        check("软链接模式直接使用原文件名而非 .lnk",
+              symlink_names == ["middle.pdf", "new.pdf"],
+              repr(symlink_names))
+        check("软链接按原文件目标创建",
+              [os.path.basename(call[0]) for call in symlink_calls]
+              == ["middle.pdf", "new.pdf"])
+        old_islink = lesson_shortcuts.os.path.islink
+        lesson_shortcuts.os.path.islink = os.path.lexists
+        symlink_manager.clear()
+        lesson_shortcuts.os.path.islink = old_islink
 
         manager.clear()
         check("时段结束后只清理自己创建的快捷方式",
@@ -183,6 +251,7 @@ def main():
               repr(actual_links))
         actual.clear()
         winapi.refresh_desktop = old_refresh_desktop
+        desktopview.sort_desktop_by_modified = old_sort_desktop
         check("桌面刷新使用 Windows Shell API", winapi.refresh_desktop())
 
         for name in ("测试.pdf",):

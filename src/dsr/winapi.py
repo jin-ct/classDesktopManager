@@ -10,7 +10,9 @@
 from __future__ import annotations
 
 import ctypes
+import base64
 import os
+import subprocess
 import sys
 from ctypes import wintypes
 
@@ -369,6 +371,7 @@ _bind(shell32.SHGetKnownFolderPath,
 _bind(shell32.SHChangeNotify,
       [ctypes.c_long, wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p],
       None)
+_bind(shell32.IsUserAnAdmin, [], wintypes.BOOL)
 _bind(kernel32.GetModuleHandleW, [wintypes.LPCWSTR], wintypes.HMODULE)
 _bind(kernel32.CreateMutexW, [ctypes.c_void_p, wintypes.BOOL,
                               wintypes.LPCWSTR], wintypes.HANDLE)
@@ -405,6 +408,9 @@ _bind(gdi32.CreateDIBSection,
 _bind(gdi32.SelectObject, [wintypes.HDC, wintypes.HGDIOBJ], wintypes.HGDIOBJ)
 _bind(ole32.CoInitializeEx, [ctypes.c_void_p, wintypes.DWORD], ctypes.c_long)
 _bind(ole32.CoUninitialize, [], None)
+_bind(ole32.CoCreateInstance,
+      [ctypes.POINTER(GUID), ctypes.c_void_p, wintypes.DWORD,
+       ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)], ctypes.c_long)
 _bind(user32.PeekMessageW,
       [ctypes.POINTER(MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT,
        wintypes.UINT], wintypes.BOOL)
@@ -421,6 +427,7 @@ ERROR_ALREADY_EXISTS = 183
 ERROR_FILE_NOT_FOUND = 2
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+ELEVATED_TASK_NAME = "classDesktopManager-Elevated"
 
 _CACHED_DPI_SCALE = None
 
@@ -607,6 +614,14 @@ def refresh_desktop():
         return False
 
 
+def is_admin():
+    """Whether the current process has administrator/symlink privileges."""
+    try:
+        return bool(shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
 def list_removable_drives():
     """返回所有可移动磁盘根目录，如 ['E:\\\\', 'F:\\\\']。"""
     buf = ctypes.create_unicode_buffer(512)
@@ -709,6 +724,151 @@ def build_launch_command(extra_args="--tray"):
         pyw = sys.executable
     script = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "main.py"))
     return '"%s" "%s" %s' % (pyw, script, extra_args)
+
+
+def build_launch_parts(extra_args="--tray"):
+    """Return (executable, argument_string) for Task Scheduler."""
+    if getattr(sys, "frozen", False):
+        return sys.executable, extra_args
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    if not os.path.isfile(pyw):
+        pyw = sys.executable
+    script = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "main.py"))
+    return pyw, '"%s" %s' % (script, extra_args)
+
+
+def _task_script():
+    return r"""
+$ErrorActionPreference = 'Stop'
+$action = New-ScheduledTaskAction -Execute $env:DSR_TASK_EXE `
+    -Argument $env:DSR_TASK_ARGS
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$principal = New-ScheduledTaskPrincipal -UserId $user `
+    -LogonType Interactive -RunLevel Highest
+$settings = New-ScheduledTaskSettingsSet `
+    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit ([TimeSpan]::Zero)
+$params = @{
+    TaskName = $env:DSR_TASK_NAME
+    Action = $action
+    Principal = $principal
+    Settings = $settings
+    Force = $true
+}
+if ($env:DSR_TASK_ONLOGON -eq '1') {
+    $params.Trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+}
+Register-ScheduledTask @params | Out-Null
+"""
+
+
+def _run_hidden(args, timeout=60):
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.run(
+        args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, encoding="utf-8",
+        errors="replace", timeout=timeout, creationflags=flags)
+
+
+def scheduled_task_exists(require_highest=False):
+    try:
+        result = _run_hidden(
+            ["schtasks.exe", "/Query", "/TN", ELEVATED_TASK_NAME, "/XML"],
+            timeout=15)
+        if result.returncode != 0:
+            return False
+        return (not require_highest
+                or "HighestAvailable" in (result.stdout or ""))
+    except Exception:
+        return False
+
+
+def ensure_elevated_task(autostart=True):
+    """Create a highest-privilege interactive task for the current user."""
+    script_path = os.path.join(paths_appdata(), "admin-symlink-task.ps1")
+    try:
+        os.makedirs(os.path.dirname(script_path), exist_ok=True)
+        with open(script_path, "w", encoding="utf-8-sig") as handle:
+            handle.write(_task_script())
+        executable, arguments = build_launch_parts("--tray")
+        env = dict(os.environ)
+        env.update({
+            "DSR_TASK_EXE": executable,
+            "DSR_TASK_ARGS": arguments,
+            "DSR_TASK_NAME": ELEVATED_TASK_NAME,
+            "DSR_TASK_ONLOGON": "1" if autostart else "0",
+        })
+        command = [
+            "powershell.exe", "-NoProfile", "-NonInteractive",
+            "-ExecutionPolicy", "Bypass", "-File", script_path,
+        ]
+        direct = subprocess.run(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, encoding="utf-8",
+            errors="replace", timeout=60,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            env=env)
+        if direct.returncode != 0 and not is_admin():
+            escaped = script_path.replace("'", "''")
+            inner = (
+                "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs "
+                "-Wait -PassThru -ArgumentList @('-NoProfile','-ExecutionPolicy',"
+                "'Bypass','-File','%s'); exit $p.ExitCode" % escaped)
+            encoded = base64.b64encode(
+                inner.encode("utf-16le")).decode("ascii")
+            elevated = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-EncodedCommand", encoded],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                errors="replace", timeout=90,
+                creationflags=getattr(
+                    subprocess, "CREATE_NO_WINDOW", 0), env=env)
+            if elevated.returncode != 0:
+                detail = (elevated.stderr or elevated.stdout or "").strip()
+                return False, detail[:300] or "管理员授权被取消或任务创建失败"
+        elif direct.returncode != 0:
+            detail = (direct.stderr or direct.stdout or "").strip()
+            return False, detail[:300] or "任务计划程序创建任务失败"
+        if not scheduled_task_exists(require_highest=True):
+            return False, "任务计划程序中没有找到最高权限任务"
+        return True, ""
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)
+
+
+def remove_elevated_task():
+    try:
+        result = _run_hidden(
+            ["schtasks.exe", "/Delete", "/TN", ELEVATED_TASK_NAME, "/F"],
+            timeout=20)
+        return result.returncode == 0 or not scheduled_task_exists(), ""
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)
+
+
+def start_elevated_task_later(delay=2):
+    """Ask Task Scheduler to start after this process has had time to exit."""
+    try:
+        command = (
+            "Start-Sleep -Seconds %d; & schtasks.exe /Run /TN '%s'"
+            % (max(1, int(delay)), ELEVATED_TASK_NAME))
+        flags = (getattr(subprocess, "DETACHED_PROCESS", 0)
+                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                 | getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden",
+             "-Command", command],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, creationflags=flags, close_fds=True)
+        return True
+    except Exception:
+        return False
+
+
+def paths_appdata():
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "classDesktopManager")
 
 
 # --------------------------------------------------------------- 单实例
