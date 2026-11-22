@@ -126,6 +126,7 @@ DEFAULTS = {
     "subjects": [],              # [{"name": "...", "keywords": [...]}]
     "auto_kinds": ["office", "image"],   # 自动关注的文件大类
     "ask_unknown": True,         # 认不出科目时弹气泡询问放哪个文件夹
+    "hide_before_delete": False,  # 复制校验后先隐藏原文件，稍后再删除
     "ext_subjects": {},          # {".xlsx": "数学"} 老师亲自指定过的类型映射
     "first_run": True,
     "desktop_path": "",          # 留空表示自动检测
@@ -137,6 +138,7 @@ DEFAULTS = {
     "lesson_shortcuts": False,      # 上课时在桌面放对应科目文件快捷方式
     "lesson_shortcut_count": 5,     # 每次最多创建多少个快捷方式
     "lesson_sort_shortcuts": False,  # 按原文件修改时间升序排列快捷方式
+    "lesson_auto_extra_shortcuts": False,  # 自动归档文件不计入前 N 个链接
     "lesson_use_symlinks": False,    # 需要管理员权限，用符号链接替代 .lnk
     "lesson_period_grace_minutes": 5,  # 课前/课后归类窗口（分钟）
     "lesson_compact_reminders": True,  # 首次强提醒后，后续只在角落提醒
@@ -147,6 +149,8 @@ DEFAULTS = {
     "ai_model": "",
     "ai_api_key": "",
     "lesson_ai_verify": False,
+    "lesson_ai_ask_threshold": 75,       # 上课时大于此值时询问当前科目
+    "lesson_ai_auto_move_threshold": 95,  # 非上课时大于此值时自动归档
     "force_archive": False,         # 强制归档：去掉「稍后处理」和关闭键
     "hide_dialog_close_button": False,  # 所有提醒对话框不显示右上角关闭键
 }
@@ -254,6 +258,19 @@ def subject_exists(cfg, name):
         return False
     desktop = cfg.get("desktop_path") or paths_os_desktop()
     return os.path.isdir(os.path.join(desktop, name))
+
+
+def ai_confidence_thresholds(cfg):
+    """Return validated ``(ask, auto_move)`` AI confidence thresholds."""
+    def parse(key):
+        try:
+            value = int(cfg.get(key, DEFAULTS[key]))
+        except (TypeError, ValueError):
+            value = int(DEFAULTS[key])
+        return max(0, min(100, value))
+
+    return (parse("lesson_ai_ask_threshold"),
+            parse("lesson_ai_auto_move_threshold"))
 
 
 # --------------------------------------------------------------- 文件分类

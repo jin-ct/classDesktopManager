@@ -45,6 +45,13 @@ def main():
           and config.DEFAULTS["lesson_ai_verify"] is False
           and config.DEFAULTS["ai_url"] == ""
           and config.DEFAULTS["ai_model"] == "")
+    check("AI 询问与自动归档阈值默认为 75/95",
+          config.ai_confidence_thresholds({}) == (75, 95))
+    check("AI 询问和非上课时自动归档阈值相互独立",
+          config.ai_confidence_thresholds({
+              "lesson_ai_ask_threshold": 90,
+              "lesson_ai_auto_move_threshold": 80,
+          }) == (90, 80))
     captured = {}
 
     def opener(request, timeout):

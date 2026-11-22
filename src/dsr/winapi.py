@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 from ctypes import wintypes
+from xml.sax.saxutils import escape as _xml_escape
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -378,6 +379,9 @@ _bind(kernel32.CreateMutexW, [ctypes.c_void_p, wintypes.BOOL,
 _bind(kernel32.GetLastError, [], wintypes.DWORD)
 _bind(kernel32.CloseHandle, [wintypes.HANDLE], wintypes.BOOL)
 _bind(kernel32.GetDriveTypeW, [wintypes.LPCWSTR], wintypes.UINT)
+_bind(kernel32.GetFileAttributesW, [wintypes.LPCWSTR], wintypes.DWORD)
+_bind(kernel32.SetFileAttributesW, [wintypes.LPCWSTR, wintypes.DWORD],
+      wintypes.BOOL)
 _bind(kernel32.GetLogicalDriveStringsW, [wintypes.DWORD, wintypes.LPWSTR],
       wintypes.DWORD)
 _bind(kernel32.GetCurrentThreadId, [], wintypes.DWORD)
@@ -425,6 +429,8 @@ KEY_SET_VALUE = 0x0002
 REG_SZ = 1
 ERROR_ALREADY_EXISTS = 183
 ERROR_FILE_NOT_FOUND = 2
+FILE_ATTRIBUTE_HIDDEN = 0x2
+INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 ELEVATED_TASK_NAME = "classDesktopManager-Elevated"
@@ -614,6 +620,16 @@ def refresh_desktop():
         return False
 
 
+def set_file_hidden(path, hidden=True):
+    """Set or clear FILE_ATTRIBUTE_HIDDEN without changing other attributes."""
+    attrs = kernel32.GetFileAttributesW(path)
+    if attrs == INVALID_FILE_ATTRIBUTES:
+        return False
+    updated = (attrs | FILE_ATTRIBUTE_HIDDEN if hidden
+               else attrs & ~FILE_ATTRIBUTE_HIDDEN)
+    return bool(kernel32.SetFileAttributesW(path, updated))
+
+
 def is_admin():
     """Whether the current process has administrator/symlink privileges."""
     try:
@@ -738,36 +754,88 @@ def build_launch_parts(extra_args="--tray"):
     return pyw, '"%s" %s' % (script, extra_args)
 
 
-def _task_script():
-    return r"""
-$ErrorActionPreference = 'Stop'
-$action = New-ScheduledTaskAction -Execute $env:DSR_TASK_EXE `
-    -Argument $env:DSR_TASK_ARGS
-$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-$principal = New-ScheduledTaskPrincipal -UserId $user `
-    -LogonType Interactive -RunLevel Highest
-$settings = New-ScheduledTaskSettingsSet `
-    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-    -ExecutionTimeLimit ([TimeSpan]::Zero)
-$params = @{
-    TaskName = $env:DSR_TASK_NAME
-    Action = $action
-    Principal = $principal
-    Settings = $settings
-    Force = $true
+def _windows_account():
+    domain = (os.environ.get("USERDOMAIN")
+              or os.environ.get("COMPUTERNAME") or "").strip()
+    user = (os.environ.get("USERNAME") or "").strip()
+    if not user:
+        user = os.path.basename(os.path.expanduser("~"))
+    return ("%s\\%s" % (domain, user)) if domain else user
+
+
+def _task_xml(autostart=True):
+    """Build Task Scheduler XML without depending on child-process env vars."""
+    executable, arguments = build_launch_parts("--tray")
+    user = _windows_account()
+    trigger = ""
+    if autostart:
+        trigger = (
+            "<LogonTrigger><Enabled>true</Enabled><UserId>%s</UserId>"
+            "</LogonTrigger>" % _xml_escape(user))
+    return """<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>%s</Author>
+    <Description>classDesktopManager elevated startup for symlink mode</Description>
+  </RegistrationInfo>
+  <Triggers>%s</Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>%s</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>%s</Command>
+      <Arguments>%s</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+""" % (
+        _xml_escape(user), trigger, _xml_escape(user),
+        _xml_escape(executable), _xml_escape(arguments),
+    )
+
+
+def _task_script(xml_path, task_name=ELEVATED_TASK_NAME):
+    escaped_path = str(xml_path).replace("'", "''")
+    escaped_name = str(task_name).replace("'", "''")
+    return """$ErrorActionPreference = 'Stop'
+$output = & schtasks.exe /Create /TN '%s' /XML '%s' /F 2>&1
+$code = $LASTEXITCODE
+if ($code -ne 0) {
+    $output | ForEach-Object { Write-Output $_ }
+    exit $code
 }
-if ($env:DSR_TASK_ONLOGON -eq '1') {
-    $params.Trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
-}
-Register-ScheduledTask @params | Out-Null
-"""
+""" % (escaped_name, escaped_path)
 
 
 def _run_hidden(args, timeout=60):
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     return subprocess.run(
         args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, text=True, encoding="utf-8",
+        stderr=subprocess.PIPE, text=True, encoding="mbcs",
         errors="replace", timeout=timeout, creationflags=flags)
 
 
@@ -787,28 +855,18 @@ def scheduled_task_exists(require_highest=False):
 def ensure_elevated_task(autostart=True):
     """Create a highest-privilege interactive task for the current user."""
     script_path = os.path.join(paths_appdata(), "admin-symlink-task.ps1")
+    xml_path = os.path.join(paths_appdata(), "admin-symlink-task.xml")
     try:
         os.makedirs(os.path.dirname(script_path), exist_ok=True)
+        with open(xml_path, "w", encoding="utf-16") as handle:
+            handle.write(_task_xml(bool(autostart)))
         with open(script_path, "w", encoding="utf-8-sig") as handle:
-            handle.write(_task_script())
-        executable, arguments = build_launch_parts("--tray")
-        env = dict(os.environ)
-        env.update({
-            "DSR_TASK_EXE": executable,
-            "DSR_TASK_ARGS": arguments,
-            "DSR_TASK_NAME": ELEVATED_TASK_NAME,
-            "DSR_TASK_ONLOGON": "1" if autostart else "0",
-        })
+            handle.write(_task_script(xml_path))
         command = [
             "powershell.exe", "-NoProfile", "-NonInteractive",
             "-ExecutionPolicy", "Bypass", "-File", script_path,
         ]
-        direct = subprocess.run(
-            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, encoding="utf-8",
-            errors="replace", timeout=60,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            env=env)
+        direct = _run_hidden(command, timeout=60)
         if direct.returncode != 0 and not is_admin():
             escaped = script_path.replace("'", "''")
             inner = (
@@ -820,10 +878,10 @@ def ensure_elevated_task(autostart=True):
             elevated = subprocess.run(
                 ["powershell.exe", "-NoProfile", "-EncodedCommand", encoded],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                stderr=subprocess.PIPE, text=True, encoding="mbcs",
                 errors="replace", timeout=90,
                 creationflags=getattr(
-                    subprocess, "CREATE_NO_WINDOW", 0), env=env)
+                    subprocess, "CREATE_NO_WINDOW", 0))
             if elevated.returncode != 0:
                 detail = (elevated.stderr or elevated.stdout or "").strip()
                 return False, detail[:300] or "管理员授权被取消或任务创建失败"

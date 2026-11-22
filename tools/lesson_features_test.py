@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import xml.etree.ElementTree as ET
 from datetime import datetime
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -44,12 +45,25 @@ def main():
           config.DEFAULTS["lesson_sort_shortcuts"] is False
           and config.DEFAULTS["lesson_period_grace_minutes"] == 5)
     check("软链接模式默认关闭", config.DEFAULTS["lesson_use_symlinks"] is False)
-    task_script = winapi._task_script()
+    check("隐藏延迟删除和额外链接默认关闭",
+          config.DEFAULTS["hide_before_delete"] is False
+          and config.DEFAULTS["lesson_auto_extra_shortcuts"] is False)
+    check("AI 询问和自动归档阈值默认可调为 75/95",
+          config.DEFAULTS["lesson_ai_ask_threshold"] == 75
+          and config.DEFAULTS["lesson_ai_auto_move_threshold"] == 95)
     task_exe, task_args = winapi.build_launch_parts("--tray")
+    task_xml = winapi._task_xml(autostart=True)
+    task_script = winapi._task_script("%DSR_XML_PATH%")
     check("管理员任务计划使用最高权限和交互式登录",
-          "-RunLevel Highest" in task_script
-          and "-AtLogOn" in task_script and bool(task_exe)
-          and "--tray" in task_args)
+          "<RunLevel>HighestAvailable</RunLevel>" in task_xml
+          and "<LogonTrigger>" in task_xml and bool(task_exe)
+          and "--tray" in task_args and "--tray" in task_xml)
+    try:
+        ET.fromstring(task_xml.encode("utf-16"))
+        xml_valid = True
+    except ET.ParseError:
+        xml_valid = False
+    check("任务计划 XML 格式有效", xml_valid)
     with tempfile.TemporaryDirectory(prefix="dsr_task_script_") as task_temp:
         task_file = os.path.join(task_temp, "task.ps1")
         with open(task_file, "w", encoding="utf-8-sig") as handle:
@@ -67,6 +81,9 @@ def main():
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         check("任务计划 PowerShell 脚本语法有效",
               parsed.returncode == 0, parsed.stderr[:200])
+        check("任务计划注册脚本不再依赖环境变量",
+              "$env:DSR_TASK" not in task_script
+              and "/XML" in task_script and "/Create" in task_script)
     check("下次角落提醒默认勾选",
           config.DEFAULTS["lesson_compact_reminders"] is True)
 
@@ -191,6 +208,24 @@ def main():
               len(json.load(open(manifest, encoding="utf-8"))) == 2)
         check("快捷方式变更后通过 Shell API 刷新桌面",
               desktop_refreshes == [True], repr(desktop_refreshes))
+        baseline_link = links[0]["link"]
+        auto_target = os.path.join(subject_dir, "auto-new.pdf")
+        with open(auto_target, "wb") as handle:
+            handle.write(b"auto")
+        os.utime(auto_target, (at(12, 0), at(12, 0)))
+        extra = manager.add_extra("数学", auto_target, False)
+        check("自动归档额外链接不会重建原有链接",
+              bool(extra) and os.path.isfile(baseline_link)
+              and len(manager._created) == 3,
+              repr(manager._created))
+        preserved = manager.refresh(
+            "数学", 1, preserve_extra=True)
+        check("普通刷新保留额外链接且不占用前 N 个",
+              os.path.isfile(extra["link"])
+              and any(item.get("extra") for item in preserved)
+              and len([item for item in preserved
+                       if not item.get("extra")]) == 1)
+        os.remove(auto_target)
 
         links = manager.refresh("数学", 2, sort_by_modified=True)
         names = [os.path.basename(item["link"]) for item in links]
@@ -276,6 +311,8 @@ def main():
         app._pending_unlock = []
         app._pending_unlock_lock = threading.RLock()
         app._unlock_event = threading.Event()
+        app._lesson_shortcut_lock = threading.RLock()
+        app._lesson_shortcut_refresh = threading.Event()
         app._ai_lesson_lock = threading.RLock()
         app._ai_lesson_choices = {}
         app._ai_lesson_pending = {}
@@ -337,15 +374,71 @@ def main():
               and os.path.isfile(locked_src)
               and os.path.isfile(os.path.join(
                   desktop, "数学", "锁定的文件.pdf")))
-        check("源文件删除前不刷新快捷方式",
+        check("未识别到当前课程时不会额外刷新快捷方式",
               len(shortcut_refreshes) == before_shortcuts)
         fileops.remove_verified_source = old_remove_verified
-        pending_record = app._pending_unlock[0]
+
+        app.cfg["hide_before_delete"] = True
+        app.cfg["classisland_enabled"] = True
+        app.cfg["lesson_shortcuts"] = True
+        app.cfg["lesson_auto_extra_shortcuts"] = True
+        extra_adds = []
+
+        class ExtraLinkManager:
+            use_symlinks = False
+
+            @staticmethod
+            def refresh(subject, count, sort_by_modified=False,
+                        preserve_extra=False):
+                extra_adds.append((subject, count, sort_by_modified))
+                return [{"subject": subject}]
+
+            @staticmethod
+            def add_extra(subject, target, sort_by_modified=False, limit=5):
+                extra_adds.append((subject, target, sort_by_modified))
+                return {"subject": subject, "target": target}
+
+        app.lesson_shortcuts = ExtraLinkManager()
+        app.lesson_ipc = None
+        old_lesson_current = lesson.current
+        lesson.current = lambda **_kwargs: {
+            "subject": "数学", "segment": "class"}
+        hidden_src = os.path.join(desktop, "隐藏等待.pdf")
+        with open(hidden_src, "wb") as handle:
+            handle.write(b"hide and wait")
+        old_remove_verified = fileops.remove_verified_source
+        remove_calls = []
+        fileops.remove_verified_source = (
+            lambda src, target: remove_calls.append((src, target)) or "busy")
+        status = app._stage_move(
+            hidden_src, "数学", "桌面", auto=True, notify=False)
+        attrs = winapi.kernel32.GetFileAttributesW(hidden_src)
+        check("复制校验后先隐藏原文件并延迟删除",
+              status == "pending" and not remove_calls
+              and extra_adds
+              and bool(attrs & winapi.FILE_ATTRIBUTE_HIDDEN)
+              and os.path.isfile(os.path.join(
+                  desktop, "数学", "隐藏等待.pdf")))
+        hidden_record = next(
+            record for record in app._pending_unlock
+            if os.path.normcase(record["src"])
+            == os.path.normcase(hidden_src))
+        hidden_record["delete_after"] = 0
+        fileops.remove_verified_source = old_remove_verified
+        app._retry_pending_move(hidden_record)
+        check("延迟时间结束后删除隐藏原文件",
+              not os.path.exists(hidden_src))
+        lesson.current = old_lesson_current
+        pending_record = next(
+            record for record in app._pending_unlock
+            if os.path.normcase(record["src"])
+            == os.path.normcase(locked_src))
         app._retry_pending_move(pending_record)
         check("源文件解锁后删除并刷新快捷方式",
               not os.path.exists(locked_src)
               and len(shortcut_refreshes) == before_shortcuts + 1)
 
+        app.cfg["hide_before_delete"] = False
         old_target = os.path.join(desktop, "数学", "同名.pdf")
         with open(old_target, "wb") as handle:
             handle.write(b"old content")
@@ -392,6 +485,11 @@ def main():
         completed["on_action"]("lesson_ai", PromptWindow())
         check("AI 科目选择会应用到整节课",
               app._ai_lesson_choices["lesson-1"] == "英语")
+        check("AI 选择的科目也会作为本节课链接科目",
+              app._shortcut_subject_for_lesson({
+                  "subject": "数学", "segment": "class",
+                  "window": "lesson-1",
+              }) == "英语")
         app._ai_lesson_pending["lesson-2"] = [{
             "path": os.path.join(desktop, "低把握度.pdf"),
             "size": 1,
@@ -413,8 +511,134 @@ def main():
         ai_suggest.AIClient = LowConfidenceAI
         app._request_ai_lesson_check("lesson-2", "数学")
         ai_suggest.AIClient = old_ai_client
-        check("AI 把握程度必须严格大于 70%",
+        check("AI 把握程度必须严格大于询问阈值",
               app._ai_lesson_choices["lesson-2"] is None)
+
+        app.cfg["lesson_ai_auto_move_threshold"] = 95
+        app._ai_lesson_pending["lesson-auto"] = [{
+            "path": os.path.join(desktop, "高把握度.pdf"),
+            "size": 1,
+            "kind": "office",
+            "origin": "桌面",
+            "reason": "",
+            "schedule_subject": "数学",
+        }]
+        app._ai_lesson_asking.add("lesson-auto")
+        spawned = []
+        app._spawn = lambda fn, *args, **kwargs: spawned.append(
+            (fn, args, kwargs))
+
+        class HighConfidenceAI:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def suggest(self, *_args, **_kwargs):
+                return {"subject": "英语", "confidence": 96}
+
+        ai_suggest.AIClient = HighConfidenceAI
+        app._request_ai_lesson_check("lesson-auto", "数学")
+        ai_suggest.AIClient = old_ai_client
+        check("上课时 AI 超过 95% 仍沿用原询问逻辑",
+              not spawned
+              and app._ai_lesson_choices.get("lesson-auto") is None
+              and completed["spec"]["title"] == "确认本节课科目")
+
+        app.cfg["lesson_ai_ask_threshold"] = 60
+        app.cfg["lesson_ai_auto_move_threshold"] = 95
+        app._ai_lesson_pending["lesson-ask-threshold"] = [{
+            "path": os.path.join(desktop, "询问阈值.pdf"),
+            "size": 1,
+            "kind": "office",
+            "origin": "桌面",
+            "reason": "",
+            "schedule_subject": "数学",
+        }]
+        app._ai_lesson_asking.add("lesson-ask-threshold")
+        asked = []
+        old_show_ai_choice = app._show_ai_lesson_choice
+        app._show_ai_lesson_choice = (
+            lambda key, schedule, subject, confidence:
+            asked.append((key, schedule, subject, confidence)))
+
+        class AdjustableAskAI:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def suggest(self, *_args, **_kwargs):
+                return {"subject": "英语", "confidence": 70}
+
+        ai_suggest.AIClient = AdjustableAskAI
+        app._request_ai_lesson_check("lesson-ask-threshold", "数学")
+        ai_suggest.AIClient = old_ai_client
+        app._show_ai_lesson_choice = old_show_ai_choice
+        check("询问阈值可在设置中调整并参与判断",
+              asked == [("lesson-ask-threshold", "数学", "英语", 70)]
+              and not spawned)
+
+        app.cfg["lesson_ai_ask_threshold"] = 75
+        app.cfg["lesson_ai_auto_move_threshold"] = 95
+        auto_moves = []
+        app._move_file = (
+            lambda path, subject, origin="", auto=False:
+            auto_moves.append((path, subject, origin, auto)))
+
+        class GenericHighConfidenceAI:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def suggest(self, *_args, **_kwargs):
+                return {"subject": "英语", "confidence": 96}
+
+        ai_suggest.AIClient = GenericHighConfidenceAI
+        app._request_ai_file_suggestion(
+            os.path.join(desktop, "非上课高把握度.pdf"), 1, "office",
+            "桌面", "数学", "", False, allow_auto_move=True)
+        check("非上课时 AI 超过阈值会用自动归档模式移动",
+              len(auto_moves) == 1
+              and auto_moves[0][1] == "英语"
+              and auto_moves[0][3] is True,
+              repr(auto_moves))
+
+        auto_moves[:] = []
+        app._request_ai_file_suggestion(
+            os.path.join(desktop, "上课高把握度.pdf"), 1, "office",
+            "桌面", "数学", "", False, allow_auto_move=False)
+        check("上课标记会禁止普通 AI 建议自动移动",
+              not auto_moves
+              and completed["spec"]["title"]
+              == "老师好呀，发现一个新文件")
+
+        app.cfg["lesson_ai_auto_move_threshold"] = 97
+        app._request_ai_file_suggestion(
+            os.path.join(desktop, "非上课阈值边界.pdf"), 1, "office",
+            "桌面", "数学", "", False, allow_auto_move=True)
+        ai_suggest.AIClient = old_ai_client
+        check("非上课自动归档阈值可在设置中调整",
+              not auto_moves)
+
+        allow_flags = []
+        old_route_ai_file = app._route_ai_file_suggestion
+        old_lesson_current = lesson.current
+        app._route_ai_file_suggestion = (
+            lambda *_args, **kwargs:
+            allow_flags.append(kwargs.get("allow_auto_move")) or True)
+        app.cfg["detect_mode"] = "all"
+        app.cfg["classisland_enabled"] = True
+        app.cfg["classisland_auto"] = False
+        app.lesson_ipc = None
+        lesson.current = lambda *_args, **_kwargs: {
+            "subject": "数学", "segment": "class",
+            "window": "class-test", "start": "10:00", "end": "10:40",
+        }
+        app._handle_new_file(
+            os.path.join(desktop, "课堂中.pdf"), 1, 0, "桌面")
+        lesson.current = lambda *_args, **_kwargs: None
+        app._handle_new_file(
+            os.path.join(desktop, "课堂外.pdf"), 1, 0, "桌面")
+        app._route_ai_file_suggestion = old_route_ai_file
+        lesson.current = old_lesson_current
+        check("普通 AI 自动移动只在上课外放行",
+              allow_flags == [False, True], repr(allow_flags))
         fileops.remove_verified_source = old_remove_verified
     finally:
         shutil.rmtree(temp, ignore_errors=True)

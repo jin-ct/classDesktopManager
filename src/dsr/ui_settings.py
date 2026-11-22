@@ -92,6 +92,7 @@ class SettingsWindow:
             "v_mode": ("detect_mode", "smart"),
             "v_duration": ("duration", 14),
             "v_ask": ("ask_unknown", True),
+            "v_hide_before_delete": ("hide_before_delete", False),
             "v_force": ("force_archive", False),
             "v_hide_dialog_close": ("hide_dialog_close_button", False),
             "v_disable_personification": (
@@ -103,6 +104,7 @@ class SettingsWindow:
             "v_lesson_shortcuts": ("lesson_shortcuts", False),
             "v_shortcut_count": ("lesson_shortcut_count", 5),
             "v_lesson_sort": ("lesson_sort_shortcuts", False),
+            "v_auto_extra": ("lesson_auto_extra_shortcuts", False),
             "v_symlink": ("lesson_use_symlinks", False),
             "v_grace": ("lesson_period_grace_minutes", 5),
             "v_ai_enabled": ("ai_enabled", False),
@@ -115,6 +117,10 @@ class SettingsWindow:
             var = getattr(self, attr, None)
             if var is not None:
                 var.set(self.cfg.get(key, default))
+        ask_threshold, auto_threshold = config.ai_confidence_thresholds(
+            self.cfg)
+        self.v_ai_ask_threshold.set(ask_threshold)
+        self.v_ai_auto_move_threshold.set(auto_threshold)
         auto_kinds = config.auto_kinds(self.cfg)
         for kind, var in self.v_kinds.items():
             var.set(kind in auto_kinds)
@@ -145,6 +151,7 @@ class SettingsWindow:
         self.v_mode = tk.StringVar(value=self.cfg.get("detect_mode", "smart"))
         self.v_duration = tk.IntVar(value=int(self.cfg.get("duration") or 14))
         self.v_ask = self._var("ask_unknown")
+        self.v_hide_before_delete = self._var("hide_before_delete")
         self.v_force = self._var("force_archive")
         self.v_hide_dialog_close = self._var("hide_dialog_close_button")
         self.v_disable_personification = self._var("disable_personification")
@@ -160,6 +167,16 @@ class SettingsWindow:
         self._check(c1, "关闭主窗口时最小化到托盘（不退出）", self.v_close_tray)
         self._check(c1, "弹出提醒时播放提示音", self.v_sound)
         self._check(c1, "暂停所有提醒", self.v_paused)
+        self._check(
+            c1, "移动后先隐藏原文件，等待 3 秒再删除",
+            self.v_hide_before_delete)
+        tk.Label(
+            c1,
+            text="复制和 SHA-256 校验完成后立即隐藏原文件并创建链接；"
+                 "若文件仍被占用，会在后台继续等待后删除。",
+            bg=CARD, fg=MUTED, font=_font(8), anchor="w", justify="left",
+            wraplength=px(540)).pack(anchor="w", padx=px(14),
+                                      pady=(0, px(6)))
         self._check(c1, "强制要求归档（去掉「稍后处理」与气泡右上角关闭键）",
                     self.v_force)
         tk.Label(c1,
@@ -285,6 +302,10 @@ class SettingsWindow:
         self._check(
             c_ci, "快捷方式创建后按修改日期排序（新日期在后）",
             self.v_lesson_sort)
+        self.v_auto_extra = self._var("lesson_auto_extra_shortcuts")
+        self._check(
+            c_ci, "上课时自动移动的文件使用额外快捷方式（不计入前 N 个）",
+            self.v_auto_extra)
         self.v_symlink = self._var("lesson_use_symlinks")
         self._check(
             c_ci, "创建软链接而不是快捷方式（需要管理员权限）",
@@ -344,14 +365,41 @@ class SettingsWindow:
             c_ai, "API 密钥", "v_ai_key", "ai_api_key", secret=True)
         self.v_lesson_ai_verify = self._var("lesson_ai_verify")
         self._check(
-            c_ai, "上课时使用 AI 校验当前科目（把握程度需大于 70%）",
+            c_ai, "上课时使用 AI 校验当前科目",
             self.v_lesson_ai_verify)
+        ask_threshold, auto_threshold = config.ai_confidence_thresholds(
+            self.cfg)
+        ask_row = tk.Frame(c_ai, bg=CARD)
+        ask_row.pack(fill="x", padx=px(14), pady=(px(2), px(3)))
+        tk.Label(ask_row, text="上课时 AI 把握程度超过", bg=CARD, fg=TEXT,
+                 font=_font(9)).pack(side="left")
+        self.v_ai_ask_threshold = tk.IntVar(value=ask_threshold)
+        tk.Spinbox(
+            ask_row, from_=0, to=100, width=5,
+            textvariable=self.v_ai_ask_threshold, justify="center",
+            font=_font(9), bg=SOFT, fg=TEXT, relief="flat",
+            highlightthickness=0).pack(side="left", padx=px(6))
+        tk.Label(ask_row, text="% 时，询问当前科目", bg=CARD, fg=MUTED,
+                 font=_font(9)).pack(side="left")
+        auto_row = tk.Frame(c_ai, bg=CARD)
+        auto_row.pack(fill="x", padx=px(14), pady=(px(2), px(5)))
+        tk.Label(auto_row, text="非上课时 AI 把握程度超过", bg=CARD, fg=TEXT,
+                 font=_font(9)).pack(side="left")
+        self.v_ai_auto_move_threshold = tk.IntVar(value=auto_threshold)
+        tk.Spinbox(
+            auto_row, from_=0, to=100, width=5,
+            textvariable=self.v_ai_auto_move_threshold, justify="center",
+            font=_font(9), bg=SOFT, fg=TEXT, relief="flat",
+            highlightthickness=0).pack(side="left", padx=px(6))
+        tk.Label(auto_row, text="% 时，自动归档到 AI 建议科目", bg=CARD,
+                 fg=MUTED, font=_font(9)).pack(side="left")
         tk.Label(
             c_ai,
             text="支持 OpenAI 兼容的 Chat Completions 接口，也兼容以 "
                  "/responses 结尾的 Responses API。启用后，文件名、来源完整路径"
                  "和分类名称会发送到所配置的服务；API 密钥保存在本机配置文件中。"
-                 "低把握度时不会自动移动，会回退到普通归档提醒。",
+                 "两个阈值都按“严格大于”生效。自动归档阈值仅用于非上课时；"
+                 "上课时仍只在超过询问阈值后询问，并沿用原来的科目选择流程。",
             bg=CARD, fg=MUTED, font=_font(8), anchor="w", justify="left",
             wraplength=px(540)).pack(anchor="w", padx=px(14),
                                       pady=(0, px(12)))
@@ -720,6 +768,7 @@ class SettingsWindow:
         self.v_duration.set(14)
         self.v_paused.set(False)
         self.v_ask.set(True)
+        self.v_hide_before_delete.set(False)
         self.v_force.set(False)
         self.v_hide_dialog_close.set(False)
         self.v_disable_personification.set(False)
@@ -731,6 +780,7 @@ class SettingsWindow:
         self.v_lesson_shortcuts.set(False)
         self.v_shortcut_count.set(5)
         self.v_lesson_sort.set(False)
+        self.v_auto_extra.set(False)
         self.v_symlink.set(False)
         self.v_grace.set(5)
         self.v_ai_enabled.set(False)
@@ -738,6 +788,8 @@ class SettingsWindow:
         self.v_ai_model.set("")
         self.v_ai_key.set("")
         self.v_lesson_ai_verify.set(False)
+        self.v_ai_ask_threshold.set(75)
+        self.v_ai_auto_move_threshold.set(95)
         self._refresh_ci_label()
         self._refresh_dl_label()
         for k, _l in config.AUTO_KIND_CHOICES:
@@ -748,6 +800,21 @@ class SettingsWindow:
     def save(self):
         ai_url = str(self.v_ai_url.get() or "").strip()
         ai_model = str(self.v_ai_model.get() or "").strip()
+        try:
+            ask_threshold = int(self.v_ai_ask_threshold.get())
+            auto_threshold = int(self.v_ai_auto_move_threshold.get())
+        except (TypeError, ValueError, tk.TclError):
+            messagebox.showerror(
+                "AI 阈值无效", "AI 把握程度阈值必须是 0～100 的整数。",
+                parent=self.win)
+            return
+        if (not 0 <= ask_threshold <= 100
+                or not 0 <= auto_threshold <= 100):
+            messagebox.showerror(
+                "AI 阈值无效",
+                "两个阈值都必须在 0～100 之间。",
+                parent=self.win)
+            return
         if self.v_ai_enabled.get():
             if not ai_url or not ai_model:
                 messagebox.showerror(
@@ -771,8 +838,7 @@ class SettingsWindow:
             return
         wants_symlink = bool(self.v_symlink.get())
         previous_symlink = bool(self.app.cfg.get("lesson_use_symlinks"))
-        restart_required = (wants_symlink and not previous_symlink
-                            and not winapi.is_admin())
+        restart_required = wants_symlink and not winapi.is_admin()
         task_sync = (wants_symlink and (
             not previous_symlink
             or bool(self.v_autostart.get())
@@ -806,6 +872,7 @@ class SettingsWindow:
         cfg["duration"] = int(self.v_duration.get())
         cfg["paused"] = bool(self.v_paused.get())
         cfg["ask_unknown"] = bool(self.v_ask.get())
+        cfg["hide_before_delete"] = bool(self.v_hide_before_delete.get())
         cfg["force_archive"] = bool(self.v_force.get())
         cfg["hide_dialog_close_button"] = bool(
             self.v_hide_dialog_close.get())
@@ -821,6 +888,7 @@ class SettingsWindow:
         cfg["classisland_ipc"] = bool(self.v_lesson_ipc.get())
         cfg["lesson_shortcuts"] = bool(self.v_lesson_shortcuts.get())
         cfg["lesson_sort_shortcuts"] = bool(self.v_lesson_sort.get())
+        cfg["lesson_auto_extra_shortcuts"] = bool(self.v_auto_extra.get())
         cfg["lesson_use_symlinks"] = wants_symlink
         try:
             shortcut_count = int(self.v_shortcut_count.get())
@@ -837,6 +905,8 @@ class SettingsWindow:
         cfg["ai_model"] = ai_model
         cfg["ai_api_key"] = str(self.v_ai_key.get() or "").strip()
         cfg["lesson_ai_verify"] = bool(self.v_lesson_ai_verify.get())
+        cfg["lesson_ai_ask_threshold"] = ask_threshold
+        cfg["lesson_ai_auto_move_threshold"] = auto_threshold
         cfg["subjects"] = self.cfg.get("subjects", [])
         cfg["first_run"] = False
         ok, err = config.save(cfg)

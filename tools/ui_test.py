@@ -187,12 +187,17 @@ def main():
           and settings.v_grace.get() == 5)
     check("设置页提供管理员软链接选项",
           settings.v_symlink.get() is False)
+    check("设置页提供隐藏延迟删除和自动归档额外链接选项",
+          settings.v_hide_before_delete.get() is False
+          and settings.v_auto_extra.get() is False)
     check("设置页提供 AI 地址、模型、密钥和课程校验",
           settings.v_ai_enabled.get() is False
           and settings.v_ai_url.get() == ""
           and settings.v_ai_model.get() == ""
           and settings.v_ai_key.get() == ""
-          and settings.v_lesson_ai_verify.get() is False)
+          and settings.v_lesson_ai_verify.get() is False
+          and settings.v_ai_ask_threshold.get() == 75
+          and settings.v_ai_auto_move_threshold.get() == 95)
     settings.v_sound.set(False)
     settings.show()
     check("再次聚焦不会丢弃未保存草稿", settings.v_sound.get() is False)

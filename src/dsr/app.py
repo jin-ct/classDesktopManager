@@ -28,7 +28,7 @@ from .tray import TrayIcon
 from .uithread import UiThread
 
 CORNERS = {"br": "右下角", "bl": "左下角", "tr": "右上角", "tl": "左上角"}
-AI_LESSON_CONFIDENCE = 70
+HIDE_DELETE_DELAY_SECONDS = 3.0
 
 PLAIN_COPY = {
     "老师好呀，发现一个新文件": "发现新文件",
@@ -310,7 +310,7 @@ class App:
                         last_subject = None
                     continue
                 info = lesson.current(cfg=self.cfg, ipc=self.lesson_ipc)
-                subject = str((info or {}).get("subject") or "")
+                subject = self._shortcut_subject_for_lesson(info)
                 force_refresh = self._lesson_shortcut_refresh.is_set()
                 self._lesson_shortcut_refresh.clear()
                 subject_changed = subject != (last_subject or "")
@@ -323,7 +323,11 @@ class App:
                         links = self.lesson_shortcuts.refresh(
                             subject,
                             self.cfg.get("lesson_shortcut_count", 5),
-                            bool(self.cfg.get("lesson_sort_shortcuts")))
+                            bool(self.cfg.get("lesson_sort_shortcuts")),
+                            preserve_extra=bool(
+                                not subject_changed
+                                and self.cfg.get(
+                                    "lesson_auto_extra_shortcuts")))
                         _log("课时快捷方式：%s，共 %d 个"
                              % (subject, len(links)))
                         if subject_changed:
@@ -379,6 +383,7 @@ class App:
             self._lesson_shortcut_stop.set()
             self._unlock_stop.set()
             self._unlock_event.set()
+            self._restore_hidden_pending_sources()
             self.lesson_shortcuts.clear()
             self.lesson_ipc.stop()
         except Exception:
@@ -620,8 +625,11 @@ class App:
                  % (name, origin, subject))
             self._spawn(self._move_file, path, subject, origin, True)
             return
+        in_class = bool(
+            lesson_info and lesson_info.get("segment") == "class")
         if self._route_ai_file_suggestion(
-                path, size, kind, origin, subject, reason, ask):
+                path, size, kind, origin, subject, reason, ask,
+                allow_auto_move=not in_class):
             return
         if subject:
             _log("提醒：%s（来源 %s，建议 %s）" % (name, origin, subject))
@@ -699,7 +707,9 @@ class App:
         except Exception as exc:  # noqa: BLE001
             _log("AI 分类请求失败：%r" % (exc,))
             result = None
-        if result and result["confidence"] > AI_LESSON_CONFIDENCE:
+        ask_threshold, _auto_threshold = config.ai_confidence_thresholds(
+            self.cfg)
+        if result and result["confidence"] > ask_threshold:
             self._show_ai_lesson_choice(
                 lesson_key, schedule_subject, result["subject"],
                 result["confidence"])
@@ -752,6 +762,7 @@ class App:
             if len(self._ai_lesson_choices) > 30:
                 for old_key in list(self._ai_lesson_choices)[:-20]:
                     self._ai_lesson_choices.pop(old_key, None)
+        self._lesson_shortcut_refresh.set()
         _log("AI 课程校验选择：%s -> %s"
              % (lesson_key, choice or "本节课不自动移动"))
         for record in pending:
@@ -777,19 +788,20 @@ class App:
                 record["kind"])
 
     def _route_ai_file_suggestion(self, path, size, kind, origin,
-                                  fallback_subject, fallback_reason, ask):
+                                  fallback_subject, fallback_reason, ask,
+                                  allow_auto_move=True):
         """Return True when an asynchronous AI suggestion owns the file."""
         if not self.cfg.get("ai_enabled"):
             return False
         self._spawn(
             self._request_ai_file_suggestion,
             path, size, kind, origin, fallback_subject,
-            fallback_reason, ask)
+            fallback_reason, ask, allow_auto_move)
         return True
 
     def _request_ai_file_suggestion(self, path, size, kind, origin,
                                     fallback_subject, fallback_reason,
-                                    ask):
+                                    ask, allow_auto_move=True):
         try:
             result = ai_suggest.AIClient(
                 self.cfg.get("ai_url"), self.cfg.get("ai_model"),
@@ -800,6 +812,15 @@ class App:
             _log("AI 文件建议请求失败：%r" % (exc,))
             result = None
         if result:
+            _ask_threshold, auto_threshold = config.ai_confidence_thresholds(
+                self.cfg)
+            if (allow_auto_move
+                    and result["confidence"] > auto_threshold):
+                _log("非上课时 AI 分类把握度超过自动归档阈值 %d%%：%s"
+                     % (auto_threshold, result["subject"]))
+                self._move_file(
+                    path, result["subject"], origin, auto=True)
+                return
             reason = "AI 建议 · 把握程度 %d%%" % round(
                 result["confidence"])
             self._show_file_bubble(
@@ -1024,16 +1045,54 @@ class App:
                      or winapi.is_admin())):
             return
         info = lesson.current(cfg=self.cfg, ipc=self.lesson_ipc)
-        subject = str((info or {}).get("subject") or "")
+        subject = self._shortcut_subject_for_lesson(info)
         with self._lesson_shortcut_lock:
             if subject:
                 self.lesson_shortcuts.refresh(
                     subject,
                     self.cfg.get("lesson_shortcut_count", 5),
-                    bool(self.cfg.get("lesson_sort_shortcuts")))
+                    bool(self.cfg.get("lesson_sort_shortcuts")),
+                    preserve_extra=bool(
+                        self.cfg.get("lesson_auto_extra_shortcuts")))
             else:
                 self.lesson_shortcuts.clear()
             self._lesson_shortcut_subject = subject or None
+
+    def _prepare_link_after_copy(self, record):
+        if not (self.cfg.get("classisland_enabled")
+                and self.cfg.get("lesson_shortcuts")
+                and (not self.lesson_shortcuts.use_symlinks
+                     or winapi.is_admin())):
+            return False
+        info = lesson.current(cfg=self.cfg, ipc=self.lesson_ipc)
+        subject = self._shortcut_subject_for_lesson(info)
+        if not subject or subject != record["subject"]:
+            return False
+        sort_by_modified = bool(self.cfg.get("lesson_sort_shortcuts"))
+        with self._lesson_shortcut_lock:
+            if (record.get("auto")
+                    and info.get("segment") == "class"
+                    and self.cfg.get("lesson_auto_extra_shortcuts")):
+                link = self.lesson_shortcuts.add_extra(
+                    subject, record["target"], sort_by_modified,
+                    self.cfg.get("lesson_shortcut_count", 5))
+                return bool(link)
+            links = self.lesson_shortcuts.refresh(
+                subject, self.cfg.get("lesson_shortcut_count", 5),
+                sort_by_modified,
+                preserve_extra=bool(
+                    self.cfg.get("lesson_auto_extra_shortcuts")))
+            return bool(links)
+
+    def _shortcut_subject_for_lesson(self, info):
+        if not info:
+            return ""
+        schedule_subject = str(info.get("subject") or "")
+        key = str(info.get("window") or info.get("start") or "")
+        with self._ai_lesson_lock:
+            if key in self._ai_lesson_choices:
+                return self._ai_lesson_choices[key] or ""
+        return schedule_subject
 
     def _show_desktop_reset(self, subject):
         """Short, non-topmost confirmation after a lesson shortcut rebuild."""
@@ -1066,7 +1125,16 @@ class App:
             self._pending_unlock = [
                 item for item in self._pending_unlock if item is not record]
 
+    def _restore_hidden_pending_sources(self):
+        with self._pending_unlock_lock:
+            pending = list(self._pending_unlock)
+        for record in pending:
+            if record.get("hidden") and os.path.exists(record["src"]):
+                winapi.set_file_hidden(record["src"], False)
+
     def _retry_pending_move(self, record):
+        if time.monotonic() < float(record.get("delete_after") or 0):
+            return False
         status = fileops.remove_verified_source(
             record["src"], record["target"])
         if status == "changed":
@@ -1090,7 +1158,8 @@ class App:
             self.watcher.rescan()
         if self.dl_watcher:
             self.dl_watcher.rescan()
-        self._refresh_active_shortcuts()
+        if not record.get("link_ready"):
+            self._refresh_active_shortcuts()
         self._ui(self.refresh_main)
         _log("已移动：%s -> %s" % (src, target))
         if not notify:
@@ -1170,7 +1239,18 @@ class App:
             "origin": origin,
             "auto": bool(auto),
             "notify": bool(notify),
+            "hidden": bool(self.cfg.get("hide_before_delete")),
         }
+        record["link_ready"] = self._prepare_link_after_copy(record)
+        if record["hidden"]:
+            if not fileops.files_match(src, target):
+                fileops.copy_replace_verified(src, target)
+            if not winapi.set_file_hidden(src, True):
+                raise OSError("无法隐藏原文件")
+            record["delete_after"] = (
+                time.monotonic() + HIDE_DELETE_DELAY_SECONDS)
+            self._enqueue_pending_move(record)
+            return "pending"
         status = fileops.remove_verified_source(src, target)
         if status == "changed":
             fileops.copy_replace_verified(src, target)

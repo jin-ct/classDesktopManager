@@ -64,21 +64,38 @@ class LessonShortcutManager:
             if had_links:
                 winapi.refresh_desktop()
 
-    def refresh(self, subject, limit=5, sort_by_modified=False):
+    def refresh(self, subject, limit=5, sort_by_modified=False,
+                preserve_extra=False):
         """Replace the current lesson's shortcuts with the newest N files."""
         with self._lock:
-            had_links = bool(self._created)
-            self._clear_locked()
+            kept_extra = []
+            if preserve_extra:
+                kept_extra = [
+                    item for item in self._created if item.get("extra")]
+                baseline = [
+                    item for item in self._created if not item.get("extra")]
+                had_links = bool(baseline)
+                self._clear_locked(baseline)
+                self._created = kept_extra
+            else:
+                had_links = bool(self._created)
+                self._clear_locked()
             folder = os.path.join(self.desktop, str(subject or "").strip())
             if not subject or not os.path.isdir(folder):
                 if had_links:
                     winapi.refresh_desktop()
                 return []
             files = []
+            extra_targets = {
+                os.path.normcase(os.path.abspath(item.get("target") or ""))
+                for item in kept_extra
+            }
             try:
                 for name in os.listdir(folder):
                     full = os.path.join(folder, name)
                     if not os.path.isfile(full) or name.lower().endswith(".lnk"):
+                        continue
+                    if os.path.normcase(os.path.abspath(full)) in extra_targets:
                         continue
                     try:
                         mtime = os.stat(full).st_mtime_ns
@@ -111,7 +128,7 @@ class LessonShortcutManager:
             if not items:
                 if had_links:
                     winapi.refresh_desktop()
-                return []
+                return list(self._created)
             try:
                 if self.use_symlinks:
                     self._create_symlinks(items)
@@ -119,14 +136,17 @@ class LessonShortcutManager:
                     self._runner(items)
             except Exception as exc:  # noqa: BLE001
                 self._log("创建课时快捷方式失败：%r" % (exc,))
-                self._created = [item for item in items
-                                 if os.path.isfile(item["link"])]
+                self._created = [
+                    item for item in items
+                    if os.path.isfile(item["link"])
+                ] + kept_extra
                 self._save_manifest()
                 winapi.refresh_desktop()
                 return list(self._created)
 
-            self._created = [item for item in items
-                             if os.path.isfile(item["link"])]
+            self._created = [
+                item for item in items if os.path.isfile(item["link"])
+            ] + kept_extra
             if sort_by_modified:
                 self._match_shortcut_times()
             self._save_manifest()
@@ -147,6 +167,70 @@ class LessonShortcutManager:
             except Exception as exc:
                 self._log("设置快捷方式时间失败：%s（%r）"
                           % (item.get("link"), exc))
+
+    def add_extra(self, subject, target, sort_by_modified=False, limit=5):
+        """Add one lesson link without rebuilding the existing top-N links."""
+        target = os.path.abspath(target)
+        if not os.path.isfile(target):
+            return None
+        with self._lock:
+            target_key = os.path.normcase(target)
+            for item in self._created:
+                if os.path.normcase(
+                        os.path.abspath(item.get("target") or "")) == target_key:
+                    if not item.get("extra"):
+                        item["extra"] = True
+                        self._save_manifest()
+                        self.refresh(
+                            subject, limit, sort_by_modified,
+                            preserve_extra=True)
+                    elif sort_by_modified:
+                        desktopview.sort_desktop_by_modified(ascending=True)
+                    return item
+            folder = os.path.dirname(target)
+            reserved = {
+                os.path.normcase(os.path.join(
+                    self.desktop, os.path.basename(item.get("link") or "")))
+                for item in self._created
+            }
+            link = self._link_path(
+                str(subject or ""), os.path.basename(target), reserved)
+            try:
+                mtime = os.stat(target).st_mtime_ns
+            except OSError:
+                return None
+            item = {
+                "link": link,
+                "target": target,
+                "workdir": folder,
+                "mtime_ns": mtime,
+                "link_type": "symlink" if self.use_symlinks else "shortcut",
+                "extra": True,
+            }
+            try:
+                if self.use_symlinks:
+                    self._create_symlinks([item])
+                else:
+                    self._runner([item])
+            except Exception as exc:  # noqa: BLE001
+                self._log("追加课时链接失败：%r" % (exc,))
+                try:
+                    if os.path.isfile(link):
+                        os.remove(link)
+                except OSError:
+                    pass
+                return None
+            if not os.path.isfile(link):
+                return None
+            self._created.append(item)
+            if sort_by_modified:
+                self._match_shortcut_times()
+            self._save_manifest()
+            winapi.refresh_desktop()
+            if sort_by_modified:
+                if not desktopview.sort_desktop_by_modified(ascending=True):
+                    self._log("无法通过 Shell 视图设置桌面修改日期排序")
+            return item
 
     def _link_path(self, subject, filename, reserved):
         stem = filename
@@ -183,8 +267,9 @@ class LessonShortcutManager:
         except Exception:
             return False
 
-    def _clear_locked(self):
-        for item in self._created:
+    def _clear_locked(self, items=None):
+        targets = self._created if items is None else list(items)
+        for item in targets:
             link = str(item.get("link") or "")
             if not self._owned_link(link, item.get("link_type")):
                 continue
