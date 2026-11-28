@@ -19,6 +19,16 @@ Windows 10 / 11 x64 · 免安装 · 常驻托盘 · 开机自启
   <img src="docs/screenshots/02-bubble.png" width="640" alt="发现新文件时的提醒气泡">
 </p>
 
+
+## 快速开始
+
+1. 打开 [Releases](../../releases) 页面，
+   下载最新版本里的 `classDesktopManager.exe`；
+2. 双击运行，**免安装**，也不需要装 Python；
+3. 首次运行会自动常驻托盘，并显示一条使用说明；
+4. 把文件复制到桌面，看气泡提示操作即可。
+
+
 ## 功能总览
 
 | 功能 | 说明 |
@@ -255,14 +265,6 @@ AI 密钥保存在本机 `%APPDATA%\classDesktopManager\config.json`。启用该
 
 开启「同时监视下载文件夹」后，下载目录里的新文件也按同一套类型规则判断，来源会
 显示为「下载」，归档目标同样是桌面的科目文件夹。
-
-## 快速开始
-
-1. 打开 [Releases](https://github.com/olykin/classDesktopManager/releases) 页面，
-   下载最新版本里的 `classDesktopManager.exe`；
-2. 双击运行，**免安装**，也不需要装 Python；
-3. 首次运行会自动常驻托盘，并显示一条使用说明；
-4. 把文件复制到桌面，看气泡提示操作即可。
 
 ## 数据与隐私
 
