@@ -14,24 +14,19 @@ from __future__ import annotations
 
 import os
 import sys
-import time
 import traceback
 
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     __package__ = "dsr"
 
-from dsr import config, paths, winapi  # noqa: E402
+from dsr import config, logging_setup, paths, winapi  # noqa: E402
 
 
 def _boot_log(msg):
     """最早期、最不可能失败的日志：打包成无控制台的 exe 后靠它排错。"""
     try:
-        d = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"),
-                         "classDesktopManager")
-        os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, "app.log"), "a", encoding="utf-8") as f:
-            f.write("[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+        logging_setup.write(msg)
     except Exception:
         pass
 
@@ -46,11 +41,7 @@ def _die(msg, code=1):
         r.destroy()
     except Exception:
         pass
-    try:
-        with open(paths.log_path(), "a", encoding="utf-8") as f:
-            f.write(msg + "\n")
-    except Exception:
-        pass
+    logging_setup.write(msg, "ERROR")
     sys.exit(code)
 
 
@@ -62,11 +53,7 @@ def main(argv=None):
 
     # --- 只允许一个实例（已有实例时静默退出，避免开机自启时弹窗打扰）
     if not winapi.acquire_single_instance():
-        try:
-            with open(paths.log_path(), "a", encoding="utf-8") as f:
-                f.write("已有实例在运行，本次启动退出。\n")
-        except Exception:
-            pass
+        logging_setup.write("已有实例在运行，本次启动退出。")
         return 0
 
     # --- 配置
@@ -118,8 +105,7 @@ def main(argv=None):
     else:
         root.after(600, lambda: app._show({
             "title": "已在后台运行",
-            "body": ["我会一直在右下角托盘里待命，",
-                     "发现新文件就出来提醒您。"],
+            "body": ["ClassDesktopManager（桌面管理助手）", "已在后台运行"],
             "hint": "单击托盘图标可以打开主界面或退出",
             "accent": "#2B6CB0",
             "buttons": [{"id": "main", "text": "打开主界面", "kind": "primary"},
@@ -134,6 +120,7 @@ def main(argv=None):
         pass
     finally:
         app.shutdown()
+        logging_setup.shutdown()
     return 0
 
 

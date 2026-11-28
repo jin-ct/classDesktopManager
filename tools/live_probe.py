@@ -5,7 +5,7 @@
 """起一次打包好的 exe，造一个新文件，然后持续枚举气泡窗口的真实矩形。
 
 不杀进程、不做断言，纯粹用于观察 exe 里气泡窗口的真实尺寸/位置，
-配合 app.log 里的 DPI 诊断行定位「打包后缩放不对」的问题。
+配合 logs\\app.log 里的 DPI 诊断行定位「打包后缩放不对」的问题。
 """
 from __future__ import annotations
 
@@ -36,10 +36,14 @@ def main():
     os.makedirs(os.path.join(DESK, "数学"), exist_ok=True)
     ad = paths.appdata_dir()
     os.makedirs(ad, exist_ok=True)
-    for f in ("config.json", "history.json", "app.log"):
+    for f in ("config.json", "history.json"):
         p = os.path.join(ad, f)
         if os.path.isfile(p):
             os.remove(p)
+    try:
+        os.remove(paths.log_path())
+    except OSError:
+        pass
     cfg = config.load()
     cfg.update({"desktop_path": DESK, "first_run": False, "autostart": False,
                 "sound": False, "start_minimized": True, "detect_mode": "all",
@@ -65,7 +69,7 @@ def main():
                   % (cls, hwnd, pid, name, rect, vis), flush=True)
         time.sleep(1.5)
     log = open(paths.log_path(), encoding="utf-8", errors="replace").read()
-    print("---- app.log ----", flush=True)
+    print("---- logs\\app.log ----", flush=True)
     print(log, flush=True)
     subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                    capture_output=True)

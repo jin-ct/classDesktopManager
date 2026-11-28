@@ -430,6 +430,7 @@ REG_SZ = 1
 ERROR_ALREADY_EXISTS = 183
 ERROR_FILE_NOT_FOUND = 2
 FILE_ATTRIBUTE_HIDDEN = 0x2
+FILE_ATTRIBUTE_READONLY = 0x1
 INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -627,6 +628,18 @@ def set_file_hidden(path, hidden=True):
         return False
     updated = (attrs | FILE_ATTRIBUTE_HIDDEN if hidden
                else attrs & ~FILE_ATTRIBUTE_HIDDEN)
+    return bool(kernel32.SetFileAttributesW(path, updated))
+
+
+def set_file_readonly(path, readonly=True):
+    """Set or clear FILE_ATTRIBUTE_READONLY without changing other attributes."""
+    attrs = kernel32.GetFileAttributesW(path)
+    if attrs == INVALID_FILE_ATTRIBUTES:
+        return False
+    updated = (attrs | FILE_ATTRIBUTE_READONLY if readonly
+               else attrs & ~FILE_ATTRIBUTE_READONLY)
+    if updated == attrs:
+        return True
     return bool(kernel32.SetFileAttributesW(path, updated))
 
 
@@ -837,6 +850,31 @@ def _run_hidden(args, timeout=60):
         args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, encoding="mbcs",
         errors="replace", timeout=timeout, creationflags=flags)
+
+
+def grant_current_user_access(path, recursive=False):
+    """Keep elevated-created cache files usable after returning to normal mode."""
+    path = os.path.abspath(path)
+    if not os.path.exists(path):
+        return False
+    user = _windows_account()
+    is_dir = os.path.isdir(path)
+    owner_args = ["icacls.exe", path, "/setowner", user, "/C", "/Q"]
+    if recursive and is_dir:
+        owner_args.append("/T")
+    try:
+        _run_hidden(owner_args, timeout=30)
+        permission = "%s:%s" % (
+            user, "(OI)(CI)F" if is_dir else "F")
+        grant_args = [
+            "icacls.exe", path, "/grant:r", permission, "/C", "/Q",
+        ]
+        if recursive and is_dir:
+            grant_args.append("/T")
+        result = _run_hidden(grant_args, timeout=60)
+        return result.returncode == 0
+    except Exception:
+        return False
 
 
 def scheduled_task_exists(require_highest=False):

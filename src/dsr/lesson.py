@@ -82,7 +82,19 @@ def effective(data, source=None, now=None, grace_minutes=5):
     if data.get("onClass"):
         effective_subject = subject
         segment = "class"
-    elif state_key in ("onclass", "prepareonclass"):
+    else:
+        next_begin = _clock_seconds(next_start)
+        grace = _grace_seconds(grace_minutes)
+        if (next_subject and next_begin is not None
+                and next_begin - grace <= now_seconds <= next_begin):
+            # The first lesson of a morning/afternoon session may not have a
+            # dedicated preparation state. Use the next-class timetable item
+            # itself, as documented by CurrentTimeLayoutItem /
+            # NextClassTimeLayoutItem.
+            effective_subject = next_subject
+            segment = "pre_class"
+
+    if not effective_subject and state_key in ("onclass", "prepareonclass"):
         # At the start of a school day ClassIsland can already select the
         # upcoming class item while its timer is not running yet. The
         # dedicated PrepareOnClass state is used for this case.
@@ -92,7 +104,7 @@ def effective(data, source=None, now=None, grace_minutes=5):
                 and start_s - now_seconds <= grace):
             effective_subject = subject
             segment = "pre_class"
-    elif "break" in state_key:
+    elif not effective_subject and "break" in state_key:
         grace = _grace_seconds(grace_minutes)
         last_end = _clock_seconds(
             str(data.get("lastEnd") or "").strip())
@@ -105,7 +117,7 @@ def effective(data, source=None, now=None, grace_minutes=5):
                 and now_seconds <= last_end + grace):
             effective_subject = last_subject or subject
             segment = "pre_recess"
-    elif "afterschool" in state_key:
+    elif not effective_subject and "afterschool" in state_key:
         last_end = _clock_seconds(str(data.get("lastEnd") or "").strip())
         if (last_end is not None
                 and now_seconds <= last_end

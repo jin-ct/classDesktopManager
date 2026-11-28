@@ -101,10 +101,14 @@ def main():
     # 清空配置/日志，准备一份指向临时桌面的配置
     ad = paths.appdata_dir()
     os.makedirs(ad, exist_ok=True)
-    for f in ("config.json", "history.json", "app.log"):
+    for f in ("config.json", "history.json"):
         p = os.path.join(ad, f)
         if os.path.isfile(p):
             os.remove(p)
+    try:
+        os.remove(paths.log_path())
+    except OSError:
+        pass
     cfg = config.load()
     cfg.update({"desktop_path": DESK, "first_run": False, "autostart": False,
                 "sound": False, "start_minimized": True, "detect_mode": "all",
@@ -244,7 +248,7 @@ def main():
         proc.kill()
     time.sleep(1.0)
     check("exe 已退出", proc.poll() is not None)
-    print("\n---- app.log ----\n%s" % log, flush=True)
+    print("\n---- logs\\app.log ----\n%s" % log, flush=True)
     print("结果：", "全部通过" if ok else "有失败项", flush=True)
     return 0 if ok else 1
 

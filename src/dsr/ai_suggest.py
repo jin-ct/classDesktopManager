@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.error
 import urllib.request
+from urllib.parse import urlsplit, urlunsplit
 
 
 class AIClient:
@@ -33,7 +35,8 @@ class AIClient:
             "只返回 JSON："
             '{"subject":"分类名称","confidence":整数百分比}'
         ) % (filename, source_path, "、".join(names))
-        if self.url.rstrip("/").lower().endswith("/responses"):
+        original_path = urlsplit(self.url).path.rstrip("/").lower()
+        if original_path.endswith("/responses"):
             payload = {"model": self.model, "input": prompt}
         else:
             payload = {
@@ -45,14 +48,31 @@ class AIClient:
                     {"role": "user", "content": prompt},
                 ],
             }
-        request = urllib.request.Request(
-            self.url,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=self._headers(),
-            method="POST",
-        )
-        with self._opener(request, timeout=self.timeout) as response:
-            raw = response.read(2 * 1024 * 1024)
+        request_data = json.dumps(
+            payload, ensure_ascii=False).encode("utf-8")
+        candidates = self._endpoint_candidates()
+        raw = None
+        for index, url in enumerate(candidates):
+            request = urllib.request.Request(
+                url,
+                data=request_data,
+                headers=self._headers(),
+                method="POST",
+            )
+            try:
+                with self._opener(request, timeout=self.timeout) as response:
+                    raw = response.read(2 * 1024 * 1024)
+                break
+            except urllib.error.HTTPError as exc:
+                status = int(exc.code or 0)
+                if status in (404, 405) and index + 1 < len(candidates):
+                    continue
+                detail = _http_error_detail(exc)
+                raise RuntimeError(
+                    "AI 请求失败：HTTP %d；实际请求：%s%s"
+                    % (status, _safe_url(url), detail)) from exc
+        if raw is None:
+            raise RuntimeError("AI 请求失败：没有可用的接口地址")
         data = json.loads(raw.decode("utf-8"))
         result = _extract_result(data)
         subject = str(result.get("subject") or "").strip()
@@ -62,6 +82,33 @@ class AIClient:
             "subject": subject,
             "confidence": _confidence(result.get("confidence")),
         }
+
+    def _endpoint_candidates(self):
+        """Accept a service base URL or an explicit compatible endpoint."""
+        parts = urlsplit(self.url)
+        if (parts.hostname or "").lower() == "api-docs.deepseek.com":
+            return ["https://api.deepseek.com/chat/completions"]
+        path = parts.path.rstrip("/")
+        lower = path.lower()
+        if (lower.endswith("/chat/completions")
+                or lower.endswith("/responses")):
+            return [urlunsplit((
+                parts.scheme, parts.netloc, path, parts.query, ""))]
+
+        root = urlunsplit((
+            parts.scheme, parts.netloc, path, parts.query, ""))
+
+        def with_path(suffix):
+            new_path = path.rstrip("/") + suffix
+            return urlunsplit((
+                parts.scheme, parts.netloc, new_path, parts.query, ""))
+
+        if not path:
+            return [
+                with_path("/chat/completions"),
+                with_path("/v1/chat/completions"),
+            ]
+        return [root.rstrip("/") + "/chat/completions"]
 
     def _headers(self):
         headers = {
@@ -121,3 +168,29 @@ def _confidence(value):
     except (TypeError, ValueError):
         return 0.0
     return max(0.0, min(100.0, number))
+
+
+def _safe_url(url):
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = "[%s]" % host
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if port:
+        host = "%s:%d" % (host, port)
+    return urlunsplit((parts.scheme, host, parts.path, "", ""))
+
+
+def _http_error_detail(exc):
+    try:
+        raw = exc.read(4096)
+        text = raw.decode("utf-8", errors="replace").strip()
+    except Exception:
+        return ""
+    if not text:
+        return ""
+    text = re.sub(r"\s+", " ", text)
+    return "；响应：" + text[:500]

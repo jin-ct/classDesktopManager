@@ -195,6 +195,8 @@ def main():
           and settings.v_ai_url.get() == ""
           and settings.v_ai_model.get() == ""
           and settings.v_ai_key.get() == ""
+          and settings.v_ai_use_suggestions.get() is True
+          and settings.v_ai_auto_non_lesson.get() is False
           and settings.v_lesson_ai_verify.get() is False
           and settings.v_ai_ask_threshold.get() == 75
           and settings.v_ai_auto_move_threshold.get() == 95)

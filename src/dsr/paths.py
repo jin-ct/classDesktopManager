@@ -10,7 +10,7 @@ import sys
 
 APP_ID = "classDesktopManager"
 APP_NAME = "classDesktopManager"
-APP_VERSION = "1.8.0"
+APP_VERSION = "2.0.0"
 APP_DIR_NAME = "classDesktopManager"   # %APPDATA% 下的目录名（ASCII 更安全）
 
 
@@ -44,8 +44,12 @@ def config_path():
     return os.path.join(appdata_dir(), "config.json")
 
 
+def log_dir():
+    return os.path.join(appdata_dir(), "logs")
+
+
 def log_path():
-    return os.path.join(appdata_dir(), "app.log")
+    return os.path.join(log_dir(), "app.log")
 
 
 def history_path():

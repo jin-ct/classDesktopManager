@@ -9,13 +9,15 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
-from dsr import lesson, paths  # noqa: E402
+from dsr import lesson, paths, winapi  # noqa: E402
+from dsr import classisland_ipc  # noqa: E402
 from dsr.classisland_ipc import ClassIslandIpcClient  # noqa: E402
 
 ok_all = True
@@ -128,6 +130,32 @@ def main():
             client.stop()
             check("启用准备路径后才解压 helper",
                   bool(exe) and os.path.isfile(exe), exe)
+
+            fallback_appdata = os.path.join(temp, "fallback-appdata")
+            fallback_client = ClassIslandIpcClient(
+                appdata_dir=fallback_appdata, helper_zip=bundle)
+            old_replace = classisland_ipc.os.replace
+            old_grant = classisland_ipc.winapi.grant_current_user_access
+
+            def denied_replace(_src, _dst):
+                raise PermissionError("old elevated cache is denied")
+
+            classisland_ipc.os.replace = denied_replace
+            classisland_ipc.winapi.grant_current_user_access = (
+                lambda *_args, **_kwargs: True)
+            try:
+                fallback_root = fallback_client._ensure_helper(
+                    threading.Event())
+            finally:
+                classisland_ipc.os.replace = old_replace
+                classisland_ipc.winapi.grant_current_user_access = old_grant
+            canonical_root = os.path.join(
+                fallback_appdata, "helpers", "classisland-ipc",
+                classisland_ipc.HELPER_VERSION)
+            check("旧管理员 helper 缓存拒绝访问时会解压到当前用户可用位置",
+                  fallback_root != canonical_root
+                  and os.path.isfile(os.path.join(
+                      fallback_root, classisland_ipc.HELPER_EXE)))
 
             client._consume_line(json.dumps({
                 "schema": 1, "type": "status", "connected": True,

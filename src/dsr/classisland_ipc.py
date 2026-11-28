@@ -20,7 +20,7 @@ import time
 import traceback
 import zipfile
 
-from . import paths
+from . import paths, winapi
 
 HELPER_BUNDLE = "classisland-ipc-helper.zip"
 HELPER_VERSION = "2.1.0.1-3"
@@ -57,6 +57,7 @@ class ClassIslandIpcClient:
         self._detail = "未启动"
         self._error = ""
         self._helper_dir = ""
+        self._force_helper_extract = False
 
     def start(self):
         """Start helper preparation in the background.
@@ -191,6 +192,10 @@ class ClassIslandIpcClient:
                 proc.wait()
                 stderr_thread.join(1.0)
             except Exception as exc:
+                if isinstance(exc, PermissionError):
+                    with self._lock:
+                        self._force_helper_extract = True
+                        self._helper_dir = ""
                 with self._lock:
                     self._detail = "IPC helper 启动失败"
                     self._error = str(exc)
@@ -250,19 +255,35 @@ class ClassIslandIpcClient:
         exe = os.path.join(root, HELPER_EXE)
         stamp = os.path.join(root, ".bundle")
         expected = self._bundle_stamp()
-        if os.path.isfile(exe) and self._read_stamp(stamp) == expected:
-            with self._lock:
-                self._helper_dir = root
-            return root
+        cached_allowed = not self._force_helper_extract
+        if (cached_allowed and os.path.isfile(exe)
+                and self._read_stamp(stamp) == expected):
+            winapi.grant_current_user_access(root, recursive=True)
+            try:
+                with open(exe, "rb"):
+                    pass
+            except OSError:
+                pass
+            else:
+                with self._lock:
+                    self._helper_dir = root
+                return root
         if stop_event.is_set():
             raise RuntimeError("IPC helper 启动已取消")
         if not os.path.isfile(self.helper_zip):
             raise FileNotFoundError("找不到内置 IPC helper：%s" % self.helper_zip)
 
         os.makedirs(os.path.dirname(root), exist_ok=True)
-        temp_dir = tempfile.mkdtemp(
-            prefix=".extract-%s-" % HELPER_VERSION,
-            dir=os.path.dirname(root))
+        try:
+            temp_dir = tempfile.mkdtemp(
+                prefix=".extract-%s-" % HELPER_VERSION,
+                dir=os.path.dirname(root))
+        except OSError:
+            # A helper extracted by an elevated process may leave the shared
+            # cache with an inaccessible DACL. A per-user temp extraction is
+            # always available and can be retried on the next normal launch.
+            temp_dir = tempfile.mkdtemp(
+                prefix="dsr-classisland-helper-%s-" % HELPER_VERSION)
         try:
             with zipfile.ZipFile(self.helper_zip, "r") as archive:
                 _safe_extract(archive, temp_dir)
@@ -273,17 +294,26 @@ class ClassIslandIpcClient:
                 raise RuntimeError("IPC helper 启动已取消")
             # This target is constructed under this application's own
             # AppData helper cache, never from configurable user input.
-            if os.path.isdir(root):
-                shutil.rmtree(root)
-            os.replace(temp_dir, root)
-            temp_dir = ""
+            final_root = root
+            try:
+                if os.path.isdir(root):
+                    shutil.rmtree(root)
+                os.replace(temp_dir, root)
+                temp_dir = ""
+            except OSError:
+                # Keep the newly extracted, user-accessible copy instead of
+                # failing solely because an older elevated cache is denied.
+                final_root = temp_dir
+                temp_dir = ""
+            winapi.grant_current_user_access(final_root, recursive=True)
         finally:
             if temp_dir and os.path.isdir(temp_dir):
                 shutil.rmtree(temp_dir, ignore_errors=True)
         with self._lock:
-            self._helper_dir = root
-        self._log("ClassIsland IPC helper 已解压：%s" % root)
-        return root
+            self._force_helper_extract = False
+            self._helper_dir = final_root
+        self._log("ClassIsland IPC helper 已解压：%s" % final_root)
+        return final_root
 
     def _bundle_stamp(self):
         stat = os.stat(self.helper_zip)

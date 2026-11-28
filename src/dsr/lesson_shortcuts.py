@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import threading
+import time
 
 from . import desktopview, paths, winapi
 
@@ -95,6 +96,10 @@ class LessonShortcutManager:
                     full = os.path.join(folder, name)
                     if not os.path.isfile(full) or name.lower().endswith(".lnk"):
                         continue
+                    if name.startswith("~$") or name.startswith("."):
+                        continue
+                    if not self._is_visible_file(full):
+                        continue
                     if os.path.normcase(os.path.abspath(full)) in extra_targets:
                         continue
                     try:
@@ -159,19 +164,31 @@ class LessonShortcutManager:
     def _match_shortcut_times(self):
         """Give each .lnk its original file's modified time for shell sorting."""
         for item in self._created:
+            # Explorer reads a symlink's timestamp from its target. Do not
+            # rewrite the target: follow_symlinks=False is unsupported on
+            # Windows and raises NotImplementedError for .lnk files as well.
+            if item.get("link_type") == "symlink":
+                continue
+            link = item.get("link")
             try:
                 stat = os.stat(item["target"])
-                os.utime(item["link"],
-                         ns=(stat.st_atime_ns, stat.st_mtime_ns),
-                         follow_symlinks=False)
+                for attempt in range(2):
+                    try:
+                        os.utime(
+                            link, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                        break
+                    except OSError:
+                        if attempt:
+                            raise
+                        time.sleep(0.05)
             except Exception as exc:
                 self._log("设置快捷方式时间失败：%s（%r）"
-                          % (item.get("link"), exc))
+                          % (link, exc))
 
     def add_extra(self, subject, target, sort_by_modified=False, limit=5):
         """Add one lesson link without rebuilding the existing top-N links."""
         target = os.path.abspath(target)
-        if not os.path.isfile(target):
+        if not os.path.isfile(target) or not self._is_visible_file(target):
             return None
         with self._lock:
             target_key = os.path.normcase(target)
@@ -255,6 +272,12 @@ class LessonShortcutManager:
                     self.desktop))] + suffix)
             index += 1
         return candidate
+
+    @staticmethod
+    def _is_visible_file(path):
+        attrs = winapi.kernel32.GetFileAttributesW(path)
+        return (attrs != winapi.INVALID_FILE_ATTRIBUTES
+                and not (attrs & winapi.FILE_ATTRIBUTE_HIDDEN))
 
     def _owned_link(self, link, link_type=None):
         try:

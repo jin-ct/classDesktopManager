@@ -19,7 +19,8 @@ import threading
 import time
 import traceback
 
-from . import ai_suggest, config, fileops, lesson, paths, usbscan, winapi
+from . import (ai_suggest, config, fileops, lesson, logging_setup, paths,
+               usbscan, winapi)
 from .bubble import BubbleManager
 from .classisland_ipc import ClassIslandIpcClient
 from .desktopwatch import DesktopWatcher
@@ -77,12 +78,7 @@ def plain_spec(spec):
 
 
 def _log(msg):
-    try:
-        line = "[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
-        with open(paths.log_path(), "a", encoding="utf-8") as f:
-            f.write(line)
-    except Exception:
-        pass
+    logging_setup.write(msg)
     try:
         print(msg)
     except Exception:
@@ -95,6 +91,8 @@ class App:
         self.cfg = cfg
         self.desktop = cfg.get("desktop_path") or winapi.get_desktop_path()
         cfg["desktop_path"] = self.desktop
+        if winapi.is_admin():
+            self._repair_user_access()
 
         self.ui_thread = None
         self.tray = None
@@ -123,6 +121,7 @@ class App:
         self._ai_lesson_choices = {}
         self._ai_lesson_pending = {}
         self._ai_lesson_asking = set()
+        self._ai_lesson_checked = set()
 
         self.main_window = None
         self.settings_window = None
@@ -136,9 +135,26 @@ class App:
         self._recent = {}          # path -> 提醒时间，避免重复打扰
         self._char_rot = 0         # 多立绘形象的轮换计数
 
+    def _repair_user_access(self):
+        """Repair ACLs created by older elevated versions, once."""
+        if int(self.cfg.get("user_access_acl_version") or 0) >= 1:
+            return
+        ok = winapi.grant_current_user_access(
+            paths.appdata_dir(), recursive=True)
+        for name in config.subject_names(self.cfg):
+            folder = os.path.join(self.desktop, name)
+            if os.path.isdir(folder):
+                ok = winapi.grant_current_user_access(
+                    folder, recursive=True) and ok
+        if ok:
+            self.cfg["user_access_acl_version"] = 1
+            config.save(self.cfg)
+            _log("已修复管理员创建文件的普通用户访问权限")
+
     # =============================================================== 启动
     def start(self):
         _log("启动：桌面目录 = %s" % self.desktop)
+        self._cleanup_stale_copy_temps()
         self._start_ui_thread()
         self._start_watcher()
         self._sync_downloads_watcher()
@@ -159,6 +175,15 @@ class App:
                 "accent": "#B7791F",
             }, duration=10))
         self.root.after(120, self._pump_ui)
+
+    def _cleanup_stale_copy_temps(self):
+        removed = 0
+        for name in config.subject_names(self.cfg):
+            folder = os.path.join(self.desktop, name)
+            if os.path.isdir(folder):
+                removed += fileops.cleanup_copy_temps(folder)
+        if removed:
+            _log("已清理上次中断留下的临时文件：%d 个" % removed)
 
     def _sync_classisland_ipc(self):
         """Start the optional IPC helper only when explicitly enabled."""
@@ -485,6 +510,12 @@ class App:
         except Exception as e:  # noqa: BLE001
             _log("打开科目文件夹失败：%r" % (e,))
 
+    def open_file(self, path):
+        try:
+            os.startfile(path)                  # noqa: S606
+        except Exception as e:  # noqa: BLE001
+            _log("打开文件失败：%r" % (e,))
+
     # ============================================================ 主界面
     def open_main(self):
         from .ui_main import MainWindow
@@ -618,8 +649,24 @@ class App:
         origin = ("U 盘 %s" % src_drive.rstrip("\\")) if from_usb else source
         if (lesson_subject and scoped
                 and self.cfg.get("classisland_auto")):
-            if self._route_ai_lesson_check(
-                    path, size, kind, origin, reason, lesson_info):
+            lesson_key = str(
+                lesson_info.get("window") or lesson_info.get("start") or "")
+            with self._ai_lesson_lock:
+                choice_known = lesson_key in self._ai_lesson_choices
+                lesson_choice = self._ai_lesson_choices.get(lesson_key)
+            if choice_known:
+                if lesson_choice:
+                    self._spawn(
+                        self._move_file, path, lesson_choice, origin, True)
+                else:
+                    self._show_file_bubble(
+                        path, size, subject, reason, origin, kind)
+                return
+            if (self._ai_lesson_enabled()
+                    and self._claim_lesson_ai_check(lesson_key)):
+                self._spawn(
+                    self._move_first_file_then_validate,
+                    path, size, kind, origin, reason, lesson_info)
                 return
             _log("自动归档：%s（来源 %s）→ %s（ClassIsland 当前课程）"
                  % (name, origin, subject))
@@ -629,7 +676,11 @@ class App:
             lesson_info and lesson_info.get("segment") == "class")
         if self._route_ai_file_suggestion(
                 path, size, kind, origin, subject, reason, ask,
-                allow_auto_move=not in_class):
+                allow_auto_move=not in_class,
+                keyword_subject=kw_subject,
+                force_ai=(
+                    not in_class
+                    and bool(self.cfg.get("ai_auto_move_non_lesson")))):
             return
         if subject:
             _log("提醒：%s（来源 %s，建议 %s）" % (name, origin, subject))
@@ -646,75 +697,86 @@ class App:
         return bool(self.cfg.get("ai_enabled")
                     and self.cfg.get("lesson_ai_verify"))
 
-    def _route_ai_lesson_check(self, path, size, kind, origin, reason,
-                               info):
-        """Return True when AI lesson validation owns this file."""
-        if (not self._ai_lesson_enabled()
-                or not info
-                or info.get("segment") != "class"):
-            return False
-        key = str(info.get("window") or info.get("start") or "")
+    def _claim_lesson_ai_check(self, lesson_key):
+        """Claim the single AI validation slot for this lesson window."""
+        with self._ai_lesson_lock:
+            if lesson_key in self._ai_lesson_checked:
+                return False
+            self._ai_lesson_checked.add(lesson_key)
+            if len(self._ai_lesson_checked) > 30:
+                for old_key in list(self._ai_lesson_checked)[:-20]:
+                    self._ai_lesson_checked.discard(old_key)
+        return True
+
+    def _move_first_file_then_validate(
+            self, path, size, kind, origin, reason, info):
+        lesson_key = str(info.get("window") or info.get("start") or "")
         schedule_subject = str(info.get("subject") or "")
+        _log("AI 课程校验：先自动归档首份文件 %s → %s"
+             % (os.path.basename(path), schedule_subject))
+        status = self._move_file(path, schedule_subject, origin, True)
+        if status not in ("done", "pending", "hidden"):
+            _log("AI 课程校验：首份文件未完成自动归档，本节课不再请求 AI"
+                 "（状态=%s）" % status)
+            return
         record = {
             "path": path,
+            "target": os.path.join(
+                self.desktop, schedule_subject, os.path.basename(path)),
             "size": size,
             "kind": kind,
             "origin": origin,
             "reason": reason,
             "schedule_subject": schedule_subject,
+            "move_status": status,
         }
-        show_as_manual = False
-        with self._ai_lesson_lock:
-            if key in self._ai_lesson_choices:
-                choice = self._ai_lesson_choices[key]
-                if choice:
-                    self._spawn(self._move_file, path, choice, origin, True)
-                else:
-                    show_as_manual = True
-                first = False
-            else:
-                self._ai_lesson_pending.setdefault(key, []).append(record)
-                first = key not in self._ai_lesson_asking
-                if first:
-                    self._ai_lesson_asking.add(key)
-                choice = None
-        if show_as_manual:
-            self._show_file_bubble(
-                path, size, schedule_subject, reason, origin, kind)
-        elif first:
-            _log("AI 课程校验：等待 %s 的分类结果" % os.path.basename(path))
-            self._spawn(
-                self._request_ai_lesson_check, key, schedule_subject)
-        return True
+        _log("AI 课程校验：首份文件自动归档结束，开始本节课唯一一次 AI 请求")
+        self._request_ai_lesson_check(
+            lesson_key, schedule_subject, record)
 
-    def _request_ai_lesson_check(self, lesson_key, schedule_subject):
+    def _request_ai_lesson_check(
+            self, lesson_key, schedule_subject, record=None):
+        if not self._ai_lesson_enabled():
+            _log("AI 课程校验：AI 总开关或课程校验开关已关闭，跳过")
+            return
+        with self._ai_lesson_lock:
+            if (lesson_key in self._ai_lesson_choices
+                    or lesson_key in self._ai_lesson_asking):
+                return
+            self._ai_lesson_pending[lesson_key] = record
+            self._ai_lesson_asking.add(lesson_key)
+        _log("AI 课程校验：课表科目=%s，可选分类=%s，参考文件=%s"
+             % (schedule_subject,
+                ", ".join(config.subject_names(self.cfg)),
+                os.path.basename((record or {}).get("path") or "")))
         client = ai_suggest.AIClient(
             self.cfg.get("ai_url"), self.cfg.get("ai_model"),
             self.cfg.get("ai_api_key"))
-        with self._ai_lesson_lock:
-            pending = list(self._ai_lesson_pending.get(lesson_key) or [])
-        if not pending:
-            with self._ai_lesson_lock:
-                self._ai_lesson_asking.discard(lesson_key)
-            return
-        first = pending[0]
+        source = record or {}
         try:
             result = client.suggest(
-                os.path.basename(first["path"]),
-                os.path.abspath(first["path"]),
+                os.path.basename(source.get("path") or ""),
+                os.path.abspath(source.get("path") or ""),
                 config.subject_names(self.cfg),
             )
         except Exception as exc:  # noqa: BLE001
-            _log("AI 分类请求失败：%r" % (exc,))
+            _log("AI 课程校验请求失败：%s" % exc)
             result = None
         ask_threshold, _auto_threshold = config.ai_confidence_thresholds(
             self.cfg)
         if result and result["confidence"] > ask_threshold:
+            _log("AI 课程校验：返回科目=%s，把握程度=%d%%"
+                 % (result["subject"], round(result["confidence"])))
+            if result["subject"].strip() == schedule_subject.strip():
+                _log("AI 课程校验：AI 科目与课表一致，沿用课表科目且不提醒")
+                self._apply_ai_lesson_choice(
+                    lesson_key, schedule_subject)
+                return
             self._show_ai_lesson_choice(
                 lesson_key, schedule_subject, result["subject"],
                 result["confidence"])
             return
-        _log("AI 分类把握度不足或失败，回退到普通提醒：%r" % (result,))
+        _log("AI 课程校验：把握度不足或请求失败，本节课不再次请求")
         self._fallback_ai_lesson(lesson_key)
 
     def _show_ai_lesson_choice(self, lesson_key, schedule_subject,
@@ -724,8 +786,10 @@ class App:
                     or lesson_key not in self._ai_lesson_asking):
                 return
         spec = {
-            "title": "确认本节课科目",
-            "body": ["请选择本节课使用的科目。"],
+            "title": "确认本节课自动移动科目",
+            "body": [
+                "此处选择用于文件的自动移动。",
+            ],
             "hint": "AI 建议：%s · 把握程度 %d%%" % (
                 ai_subject, round(confidence)),
             "buttons": [
@@ -756,7 +820,7 @@ class App:
 
     def _apply_ai_lesson_choice(self, lesson_key, choice):
         with self._ai_lesson_lock:
-            pending = self._ai_lesson_pending.pop(lesson_key, [])
+            record = self._ai_lesson_pending.pop(lesson_key, None)
             self._ai_lesson_choices[lesson_key] = choice or None
             self._ai_lesson_asking.discard(lesson_key)
             if len(self._ai_lesson_choices) > 30:
@@ -765,43 +829,105 @@ class App:
         self._lesson_shortcut_refresh.set()
         _log("AI 课程校验选择：%s -> %s"
              % (lesson_key, choice or "本节课不自动移动"))
-        for record in pending:
-            if choice:
+        if choice and record:
+            scheduled = record.get("schedule_subject")
+            target = record.get("target")
+            if (choice != scheduled and target and os.path.isfile(target)):
+                _log("AI 课程校验：纠正首份归档文件 %s → %s"
+                     % (scheduled, choice))
                 self._spawn(
-                    self._move_file, record["path"], choice,
-                    record["origin"], True)
-            else:
-                self._show_ask_bubble(
-                    record["path"], record["size"], record["origin"],
-                    record["kind"])
+                    self._relocate_lesson_file,
+                    record, choice, scheduled)
+            elif choice != scheduled:
+                _log("AI 课程校验：首份归档文件已不存在，无法纠正 %s → %s"
+                     % (scheduled, choice))
+
+    def _relocate_lesson_file(self, record, choice, scheduled):
+        """Move the first archived file and keep pending cleanup in sync."""
+        old_target = str(record.get("target") or "")
+        new_target = os.path.join(
+            self.desktop, choice, os.path.basename(old_target))
+        pending = None
+        old_delete_after = 0
+        with self._pending_unlock_lock:
+            for item in self._pending_unlock:
+                if (os.path.normcase(os.path.abspath(item.get("target", "")))
+                        == os.path.normcase(os.path.abspath(old_target))):
+                    pending = item
+                    break
+            if pending is not None:
+                old_delete_after = float(pending.get("delete_after") or 0)
+                pending["delete_after"] = max(
+                    time.monotonic() + 30, old_delete_after)
+
+        status = self._move_file(
+            old_target, choice, scheduled or record.get("origin") or "桌面",
+            True)
+        if status in ("done", "pending", "hidden"):
+            if pending is not None:
+                with self._pending_unlock_lock:
+                    pending["target"] = new_target
+                    pending["subject"] = choice
+                    expected = pending.get("signatures")
+                    if expected and os.path.isfile(new_target):
+                        pending["signatures"] = (
+                            expected[0], fileops.file_signature(new_target))
+                    if old_delete_after:
+                        pending["delete_after"] = old_delete_after
+                    else:
+                        pending.pop("delete_after", None)
+                self._unlock_event.set()
+            _log("AI 课程校验：首份文件纠正完成 %s（状态=%s）"
+                 % (new_target, status))
+            return
+        if pending is not None:
+            with self._pending_unlock_lock:
+                if old_delete_after:
+                    pending["delete_after"] = old_delete_after
+                else:
+                    pending.pop("delete_after", None)
+            self._unlock_event.set()
+        _log("AI 课程校验：首份文件纠正失败 %s → %s（状态=%s）"
+             % (scheduled, choice, status))
 
     def _fallback_ai_lesson(self, lesson_key):
         with self._ai_lesson_lock:
-            pending = self._ai_lesson_pending.pop(lesson_key, [])
+            self._ai_lesson_pending.pop(lesson_key, None)
             self._ai_lesson_choices[lesson_key] = None
             self._ai_lesson_asking.discard(lesson_key)
-        for record in pending:
-            self._show_file_bubble(
-                record["path"], record["size"],
-                record["schedule_subject"],
-                "AI 把握度不足，请手动确认", record["origin"],
-                record["kind"])
 
     def _route_ai_file_suggestion(self, path, size, kind, origin,
                                   fallback_subject, fallback_reason, ask,
-                                  allow_auto_move=True):
+                                  allow_auto_move=True, keyword_subject="",
+                                  force_ai=False):
         """Return True when an asynchronous AI suggestion owns the file."""
-        if not self.cfg.get("ai_enabled"):
+        if (not self.cfg.get("ai_enabled")
+                or not self.cfg.get("ai_use_suggestions", True)):
             return False
+        if keyword_subject and not force_ai:
+            _log("AI 建议：跳过，文件名关键字已确定科目；文件=%s"
+                 % os.path.basename(path))
+            return False
+        local_hint = fallback_subject or "无"
+        if keyword_subject:
+            _log("AI 建议：非上课时强制等待 AI 判断是否自动归档；"
+                 "关键字优先科目=%s，文件=%s"
+                 % (keyword_subject, os.path.basename(path)))
+        else:
+            _log("AI 建议：等待 AI 结果；本地候选=%s，文件=%s"
+                 % (local_hint, os.path.basename(path)))
         self._spawn(
             self._request_ai_file_suggestion,
             path, size, kind, origin, fallback_subject,
-            fallback_reason, ask, allow_auto_move)
+            fallback_reason, ask, allow_auto_move, keyword_subject)
         return True
 
     def _request_ai_file_suggestion(self, path, size, kind, origin,
                                     fallback_subject, fallback_reason,
-                                    ask, allow_auto_move=True):
+                                    ask, allow_auto_move=True,
+                                    keyword_subject=""):
+        name = os.path.basename(path)
+        _log("AI 建议：开始请求 %s" % name)
         try:
             result = ai_suggest.AIClient(
                 self.cfg.get("ai_url"), self.cfg.get("ai_model"),
@@ -809,31 +935,53 @@ class App:
                     os.path.basename(path), os.path.abspath(path),
                     config.subject_names(self.cfg))
         except Exception as exc:  # noqa: BLE001
-            _log("AI 文件建议请求失败：%r" % (exc,))
+            _log("AI 文件建议请求失败：%s（文件=%s）" % (exc, name))
             result = None
         if result:
+            _log("AI 建议：返回科目=%s，把握程度=%d%%（文件=%s）"
+                 % (result["subject"], round(result["confidence"]), name))
             _ask_threshold, auto_threshold = config.ai_confidence_thresholds(
                 self.cfg)
+            chosen_subject = keyword_subject or result["subject"]
             if (allow_auto_move
+                    and self.cfg.get("ai_auto_move_non_lesson")
                     and result["confidence"] > auto_threshold):
-                _log("非上课时 AI 分类把握度超过自动归档阈值 %d%%：%s"
-                     % (auto_threshold, result["subject"]))
+                _log("AI 自动归档：非上课时把握度超过 %d%%，"
+                     "目标科目=%s%s（文件=%s）"
+                     % (auto_threshold, chosen_subject,
+                        "（关键字优先）" if keyword_subject else "", name))
                 self._move_file(
-                    path, result["subject"], origin, auto=True)
+                    path, chosen_subject, origin, auto=True)
                 return
-            reason = "AI 建议 · 把握程度 %d%%" % round(
-                result["confidence"])
+            if keyword_subject:
+                reason = ("文件名关键字优先 · AI 把握程度 %d%%"
+                          % round(result["confidence"]))
+            else:
+                reason = "AI 建议 · 把握程度 %d%%" % round(
+                    result["confidence"])
             self._show_file_bubble(
-                path, size, result["subject"], reason, origin, kind)
+                path, size, chosen_subject, reason, origin, kind)
+            _log("AI 建议：已显示建议科目=%s（文件=%s）"
+                 % (chosen_subject, name))
+            return
+        if keyword_subject:
+            _log("AI 建议：无有效结果，按关键字优先回退科目=%s（文件=%s）"
+                 % (keyword_subject, name))
+            self._show_file_bubble(
+                path, size, keyword_subject,
+                "文件名关键字优先 · AI 未返回有效结果",
+                origin, kind)
             return
         if fallback_subject:
+            _log("AI 建议：无有效结果，回退本地候选=%s（文件=%s）"
+                 % (fallback_subject, name))
             self._show_file_bubble(
                 path, size, fallback_subject, fallback_reason, origin, kind)
         elif ask:
+            _log("AI 建议：无有效结果，改为手动选择科目（文件=%s）" % name)
             self._show_ask_bubble(path, size, origin, kind)
         else:
-            _log("AI 无有效建议，且没有可用的本地分类：%s"
-                 % os.path.basename(path))
+            _log("AI 建议：无有效结果，且没有本地分类（文件=%s）" % name)
 
     # ============================================================ 气泡
     def _character_path(self):
@@ -1118,6 +1266,11 @@ class App:
             ]
             self._pending_unlock.append(record)
         self._unlock_event.set()
+        if record.get("delete_after"):
+            delay = max(0.2, float(record["delete_after"]) - time.monotonic())
+            timer = threading.Timer(delay, self._unlock_event.set)
+            timer.daemon = True
+            timer.start()
         _log("等待解锁后删除源文件：%s" % record["src"])
 
     def _remove_pending_move(self, record):
@@ -1132,20 +1285,76 @@ class App:
             if record.get("hidden") and os.path.exists(record["src"]):
                 winapi.set_file_hidden(record["src"], False)
 
+    def _release_pending_source(self, src):
+        source_key = os.path.normcase(os.path.abspath(src))
+        with self._pending_unlock_lock:
+            matched = next(
+                (record for record in self._pending_unlock
+                 if os.path.normcase(os.path.abspath(record["src"]))
+                 == source_key), None)
+            if matched:
+                self._pending_unlock.remove(matched)
+        if matched and os.path.exists(src):
+            winapi.set_file_hidden(src, False)
+
     def _retry_pending_move(self, record):
         if time.monotonic() < float(record.get("delete_after") or 0):
             return False
+        expected = record.get("signatures")
+        if record.get("completion_done") and expected:
+            if fileops.file_signature(record["src"]) != expected[0]:
+                self._abandon_pending_source(record, redetect=True)
+                return True
         status = fileops.remove_verified_source(
-            record["src"], record["target"])
+            record["src"], record["target"], expected_signatures=expected)
         if status == "changed":
-            fileops.copy_replace_verified(record["src"], record["target"])
-            status = fileops.remove_verified_source(
+            if record.get("completion_done"):
+                self._abandon_pending_source(record, redetect=True)
+                return True
+            fileops.copy_replace_verified(
                 record["src"], record["target"])
+            record["signatures"] = (
+                fileops.file_signature(record["src"]),
+                fileops.file_signature(record["target"]))
+            status = fileops.remove_verified_source(
+                record["src"], record["target"],
+                expected_signatures=record["signatures"])
         if status not in ("removed", "missing"):
+            now = time.monotonic()
+            if now - float(record.get("last_busy_log") or 0) >= 30:
+                record["last_busy_log"] = now
+                _log("源文件仍无法删除（%s）：%s"
+                     % (status, record["src"]))
             return False
         self._remove_pending_move(record)
-        self._finish_archive(record)
+        if record.get("completion_done"):
+            self._finish_pending_cleanup(record)
+        else:
+            self._finish_archive(record)
         return True
+
+    def _abandon_pending_source(self, record, redetect=False):
+        self._remove_pending_move(record)
+        src = record["src"]
+        if record.get("hidden") and os.path.exists(src):
+            winapi.set_file_hidden(src, False)
+        _log("源文件已变化或不可安全删除，已停止旧清理任务：%s" % src)
+        if redetect and os.path.isfile(src):
+            try:
+                st = os.stat(src)
+                self._recent.pop(src, None)
+                self._on_new_file(
+                    src, st.st_size, st.st_mtime, record.get("origin") or "桌面")
+            except OSError:
+                pass
+
+    def _finish_pending_cleanup(self, record):
+        if self.watcher:
+            self.watcher.rescan()
+        if self.dl_watcher:
+            self.dl_watcher.rescan()
+        self._ui(self.refresh_main)
+        _log("延迟删除完成：%s" % record["src"])
 
     def _finish_archive(self, record):
         src = record["src"]
@@ -1177,7 +1386,7 @@ class App:
             "hint": "文件：%s" % config.short_name(
                 os.path.basename(target), 42),
             "buttons": [
-                {"id": "open", "text": "打开「%s」" % subject, "kind": "ghost"},
+                {"id": "open", "text": "打开文件", "kind": "ghost"},
                 {"id": "cancel_archive", "text": "取消归档", "kind": "ghost"},
                 {"id": "dismiss", "text": "完成", "kind": "primary"},
             ],
@@ -1193,9 +1402,10 @@ class App:
         def action(aid, win):
             if aid == "open":
                 win.begin_close()
-                self.open_subject_folder(subject)
+                self.open_file(target)
             elif aid == "cancel_archive":
                 win.begin_close()
+                self._release_pending_source(src)
                 self._spawn(self._undo_move, target, src, subject)
             elif aid == "checkbox":
                 box = win.spec.get("checkbox")
@@ -1231,7 +1441,15 @@ class App:
     def _stage_move(self, src, subject, origin="", auto=False,
                     notify=True):
         target = os.path.join(self.desktop, subject, os.path.basename(src))
-        fileops.copy_replace_verified(src, target)
+        target_dir = os.path.dirname(target)
+        os.makedirs(target_dir, exist_ok=True)
+        if winapi.is_admin():
+            winapi.grant_current_user_access(target_dir, recursive=True)
+        try:
+            fileops.copy_replace_verified(src, target)
+        except PermissionError:
+            winapi.grant_current_user_access(target_dir, recursive=True)
+            fileops.copy_replace_verified(src, target)
         record = {
             "src": src,
             "target": target,
@@ -1241,20 +1459,37 @@ class App:
             "notify": bool(notify),
             "hidden": bool(self.cfg.get("hide_before_delete")),
         }
+        record["signatures"] = (
+            fileops.file_signature(src),
+            fileops.file_signature(target))
         record["link_ready"] = self._prepare_link_after_copy(record)
         if record["hidden"]:
             if not fileops.files_match(src, target):
                 fileops.copy_replace_verified(src, target)
+                record["signatures"] = (
+                    fileops.file_signature(src),
+                    fileops.file_signature(target))
             if not winapi.set_file_hidden(src, True):
                 raise OSError("无法隐藏原文件")
             record["delete_after"] = (
                 time.monotonic() + HIDE_DELETE_DELAY_SECONDS)
+            record["completion_done"] = True
             self._enqueue_pending_move(record)
-            return "pending"
-        status = fileops.remove_verified_source(src, target)
+            try:
+                self._finish_archive(record)
+            except Exception:
+                _log("隐藏文件后显示归档完成失败：\n%s"
+                     % traceback.format_exc())
+            return "hidden"
+        status = fileops.remove_verified_source(
+            src, target, expected_signatures=record["signatures"])
         if status == "changed":
             fileops.copy_replace_verified(src, target)
-            status = fileops.remove_verified_source(src, target)
+            record["signatures"] = (
+                fileops.file_signature(src),
+                fileops.file_signature(target))
+            status = fileops.remove_verified_source(
+                src, target, expected_signatures=record["signatures"])
         if status in ("removed", "missing"):
             self._finish_archive(record)
             return "done"
@@ -1271,20 +1506,26 @@ class App:
                              "kind": "primary"}],
                 "accent": "#C53030",
             }, duration=8)
-            return
+            return None
         try:
-            source_dir = os.path.dirname(src)
-            os.makedirs(source_dir, exist_ok=True)
-            returned = self._unique_target(
-                source_dir, os.path.basename(target))
-            fileops.copy_replace_verified(target, returned)
-            status = fileops.remove_verified_source(target, returned)
-            if status not in ("removed", "missing"):
-                try:
-                    os.remove(returned)
-                except OSError:
-                    pass
-                raise OSError("归档后的文件仍在使用中，请稍后再试")
+            if os.path.exists(src):
+                # The delayed-delete path may still have the hidden original.
+                # In that case cancellation only removes the copied archive.
+                fileops.remove_file(target)
+                returned = src
+            else:
+                source_dir = os.path.dirname(src)
+                os.makedirs(source_dir, exist_ok=True)
+                returned = self._unique_target(
+                    source_dir, os.path.basename(target))
+                fileops.copy_replace_verified(target, returned)
+                status = fileops.remove_verified_source(target, returned)
+                if status not in ("removed", "missing"):
+                    try:
+                        fileops.remove_file(returned)
+                    except OSError:
+                        pass
+                    raise OSError("归档后的文件仍在使用中，请稍后再试")
         except Exception as exc:  # noqa: BLE001
             _log("取消归档失败：%r" % (exc,))
             self._show({
@@ -1325,14 +1566,18 @@ class App:
                 "buttons": [{"id": "dismiss", "text": "知道了", "kind": "primary"}],
                 "accent": "#B7791F",
             }, duration=8)
-            return
+            return None
         try:
             status = self._stage_move(src, subject, origin, auto, notify=True)
         except Exception as e:  # noqa: BLE001
             _log("安全移动失败：%r" % (e,))
             self._show_move_error(src, subject, e)
-            return
-        _log("安全移动状态：%s（%s）" % (status, src))
+            return None
+        if status == "hidden":
+            _log("归档完成，后台清理隐藏原文件：%s" % src)
+        else:
+            _log("安全移动状态：%s（%s）" % (status, src))
+        return status
 
     # ============================================================ 立即检测
     def check_now(self):
@@ -1447,7 +1692,7 @@ class App:
             try:
                 status = self._stage_move(
                     full, subject, origin, auto=False, notify=False)
-                if status == "done":
+                if status in ("done", "hidden"):
                     done += 1
                 else:
                     pending += 1

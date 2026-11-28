@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import os
 import sys
+from io import BytesIO
+from urllib.error import HTTPError
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
@@ -45,6 +47,9 @@ def main():
           and config.DEFAULTS["lesson_ai_verify"] is False
           and config.DEFAULTS["ai_url"] == ""
           and config.DEFAULTS["ai_model"] == "")
+    check("AI 建议默认启用且非上课自动归档默认关闭",
+          config.DEFAULTS["ai_use_suggestions"] is True
+          and config.DEFAULTS["ai_auto_move_non_lesson"] is False)
     check("AI 询问与自动归档阈值默认为 75/95",
           config.ai_confidence_thresholds({}) == (75, 95))
     check("AI 询问和非上课时自动归档阈值相互独立",
@@ -84,6 +89,109 @@ def main():
           payload["model"] == "test-model"
           and captured["request"].get_header("Authorization")
           == "Bearer secret")
+    check("完整端点不会被重复拼接",
+          captured["request"].full_url
+          == "https://example.test/v1/chat/completions")
+
+    deepseek_calls = []
+
+    def deepseek_opener(request, timeout):
+        deepseek_calls.append(request.full_url)
+        return Response({
+            "choices": [{"message": {
+                "content": '{"subject":"数学","confidence":94}'
+            }}]
+        })
+
+    deepseek = AIClient(
+        "https://api.deepseek.com", "deepseek-chat",
+        "secret", opener=deepseek_opener)
+    result = deepseek.suggest(
+        "第三单元练习.pdf", "C:\\Desktop\\第三单元练习.pdf", ["数学", "英语"])
+    check("DeepSeek 根地址自动补全 Chat Completions 路径",
+          result == {"subject": "数学", "confidence": 94.0}
+          and deepseek_calls == [
+              "https://api.deepseek.com/chat/completions"])
+
+    v1_calls = []
+
+    def v1_opener(request, timeout):
+        v1_calls.append(request.full_url)
+        return Response({
+            "choices": [{"message": {
+                "content": '{"subject":"英语","confidence":88}'
+            }}]
+        })
+
+    AIClient(
+        "https://api.deepseek.com/v1", "deepseek-chat",
+        opener=v1_opener).suggest("english.pdf", "C:\\english.pdf",
+                                  ["数学", "英语"])
+    check("DeepSeek /v1 基地址自动补全子路径",
+          v1_calls == [
+              "https://api.deepseek.com/v1/chat/completions"])
+
+    docs_calls = []
+
+    def docs_opener(request, timeout):
+        docs_calls.append(request.full_url)
+        return Response({
+            "choices": [{"message": {
+                "content": '{"subject":"数学","confidence":88}'
+            }}]
+        })
+
+    AIClient(
+        "https://api-docs.deepseek.com/zh-cn/", "deepseek-chat",
+        opener=docs_opener).suggest(
+            "docs.pdf", "C:\\docs.pdf", ["数学", "英语"])
+    check("误填 DeepSeek 文档网页地址时会改用 API 端点",
+          docs_calls == [
+              "https://api.deepseek.com/chat/completions"])
+
+    fallback_calls = []
+
+    def openai_root_opener(request, timeout):
+        fallback_calls.append(request.full_url)
+        if len(fallback_calls) == 1:
+            raise HTTPError(
+                request.full_url, 404, "Not Found", {},
+                BytesIO(b'{"error":"not found"}'))
+        return Response({
+            "choices": [{"message": {
+                "content": '{"subject":"数学","confidence":88}'
+            }}]
+        })
+
+    result = AIClient(
+        "https://example.test", "test-model",
+        opener=openai_root_opener).suggest(
+            "exercise.pdf", "C:\\exercise.pdf", ["数学", "英语"])
+    check("根地址 404 时自动尝试 OpenAI 风格路径",
+          result == {"subject": "数学", "confidence": 88.0}
+          and fallback_calls == [
+              "https://example.test/chat/completions",
+              "https://example.test/v1/chat/completions",
+          ], repr(fallback_calls))
+
+    def failing_opener(request, timeout):
+        raise HTTPError(
+            request.full_url, 404, "Not Found", {},
+            BytesIO(b'{"error":"not found"}'))
+
+    try:
+        AIClient(
+            "https://api.deepseek.com?token=TOP_SECRET", "deepseek-chat",
+            opener=failing_opener).suggest(
+                "x.pdf", "C:\\x.pdf", ["数学"])
+        endpoint_error = ""
+    except RuntimeError as exc:
+        endpoint_error = str(exc)
+    check("404 诊断包含实际端点且不泄露 URL 查询参数",
+          "/chat/completions" in endpoint_error
+          and "TOP_SECRET" not in endpoint_error
+          and "HTTP 404" in endpoint_error,
+          endpoint_error)
 
     def responses_opener(request, timeout):
         captured["responses"] = json.loads(

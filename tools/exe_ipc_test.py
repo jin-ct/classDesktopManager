@@ -76,7 +76,7 @@ def main():
         proc = start(EXE, env, appdata, False)
         deadline = time.time() + 45
         log_path = os.path.join(
-            appdata, "classDesktopManager", "app.log")
+            appdata, "classDesktopManager", "logs", "app.log")
         while time.time() < deadline:
             if os.path.isfile(log_path) and proc.poll() is not None:
                 break

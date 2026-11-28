@@ -110,6 +110,7 @@ DEFAULT_SUBJECTS = ["语文", "数学", "英语", "科学", "道德与法治", "
 
 DEFAULTS = {
     "version": 1,
+    "user_access_acl_version": 0,
     "autostart": False,
     "start_minimized": True,
     "close_to_tray": True,
@@ -148,6 +149,8 @@ DEFAULTS = {
     "ai_url": "",
     "ai_model": "",
     "ai_api_key": "",
+    "ai_use_suggestions": True,          # 本地识别失败时才使用 AI 建议
+    "ai_auto_move_non_lesson": False,    # 非上课时高把握度 AI 建议自动归档
     "lesson_ai_verify": False,
     "lesson_ai_ask_threshold": 75,       # 上课时大于此值时询问当前科目
     "lesson_ai_auto_move_threshold": 95,  # 非上课时大于此值时自动归档

@@ -18,15 +18,19 @@ RPC_E_CHANGED_MODE = -2147417850
 CLSCTX_ALL = 0x17
 SWC_DESKTOP = 8
 SWFO_NEEDDISPATCH = 0x1
+ISHELL_WINDOWS_FIND_WINDOW_SW = 15
 
 CLSID_SHELL_WINDOWS = "{9BA05972-F6A8-11CF-A442-00A0C90A8F39}"
 IID_ISHELL_WINDOWS = "{85CB6900-4D95-11CF-960C-0080C7F4EE85}"
 IID_ISERVICE_PROVIDER = "{6D5140C1-7436-11CE-8034-00AA006009FA}"
 SID_STOP_LEVEL_BROWSER = "{4C96BE40-915C-11CF-99D3-00AA004AE837}"
-IID_ISHELL_BROWSER = "{E2A5371E-1060-11D0-944C-00A0C90F27F9}"
+IID_ISHELL_BROWSER = "{000214E2-0000-0000-C000-000000000046}"
 IID_ISHELL_VIEW = "{000214E3-0000-0000-C000-000000000046}"
 IID_IFOLDER_VIEW2 = "{1AF3A467-214F-4298-908E-06B03E0B39F9}"
 PKEY_DATE_MODIFIED = "{F29F85E0-4FF9-1068-AB91-08002B27B3D9}"
+# IFolderView2 inherits IFolderView. SetSortColumns is preceded by 17
+# IFolderView methods and 7 additional IFolderView2 methods.
+IFOLDER_VIEW2_SET_SORT_COLUMNS = 27
 last_error = ""
 
 
@@ -70,13 +74,13 @@ def _vcall(pointer, index, restype, *argtypes):
         vtable, ctypes.POINTER(ctypes.c_void_p))[index]
     function = ctypes.WINFUNCTYPE(
         restype, ctypes.c_void_p, *argtypes)(address)
-    return function(pointer)
+    return function
 
 
 def _release(pointer):
     if pointer:
         try:
-            _vcall(pointer, 2, ctypes.c_ulong)
+            _vcall(pointer, 2, ctypes.c_ulong)(pointer)
         except Exception:
             pass
 
@@ -89,6 +93,22 @@ def _query_interface(pointer, iid_text):
         ctypes.POINTER(ctypes.c_void_p)
     )(pointer, ctypes.byref(iid), ctypes.byref(output))
     return output.value if hr >= 0 else None
+
+
+def _set_modified_sort(folder_view, ascending=True):
+    """Set the active folder view's modified-date sort column."""
+    column = SORTCOLUMN()
+    column.propkey.fmtid = _guid(PKEY_DATE_MODIFIED)
+    column.propkey.pid = 14
+    column.nDirection = 1 if ascending else -1
+    hr = _vcall(
+        folder_view, IFOLDER_VIEW2_SET_SORT_COLUMNS, ctypes.c_long,
+        ctypes.POINTER(SORTCOLUMN), ctypes.c_int
+    )(folder_view, ctypes.byref(column), 1)
+    if hr < 0:
+        global last_error
+        last_error = "SetSortColumns=0x%08x" % (hr & 0xffffffff)
+    return hr >= 0
 
 
 def sort_desktop_by_modified(ascending=True):
@@ -135,14 +155,16 @@ def _sort_desktop_sta(ascending=True):
         location = VARIANT()
         location.vt = 3  # VT_I4
         location.value.lVal = 0  # CSIDL_DESKTOP
+        location_root = VARIANT()  # VT_EMPTY; the COM stub rejects NULL here
         hwnd = ctypes.c_long()
         dispatch = ctypes.c_void_p()
         hr = _vcall(
-            shell_windows, 11, ctypes.c_long,
+            shell_windows, ISHELL_WINDOWS_FIND_WINDOW_SW, ctypes.c_long,
             ctypes.POINTER(VARIANT), ctypes.POINTER(VARIANT),
             ctypes.c_int, ctypes.POINTER(ctypes.c_long),
             ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)
-        )(shell_windows, ctypes.byref(location), None, SWC_DESKTOP,
+        )(shell_windows, ctypes.byref(location),
+          ctypes.byref(location_root), SWC_DESKTOP,
           ctypes.byref(hwnd), SWFO_NEEDDISPATCH,
           ctypes.byref(dispatch))
         if hr < 0 or not dispatch.value:
@@ -187,17 +209,7 @@ def _sort_desktop_sta(ascending=True):
             last_error = "QueryInterface(IFolderView2) failed"
             return False
         pointers.append(ctypes.c_void_p(folder_view))
-        column = SORTCOLUMN()
-        column.propkey.fmtid = _guid(PKEY_DATE_MODIFIED)
-        column.propkey.pid = 14
-        column.nDirection = 1 if ascending else -1
-        hr = _vcall(
-            folder_view, 23, ctypes.c_long, ctypes.c_int,
-            ctypes.POINTER(SORTCOLUMN)
-        )(folder_view, 1, ctypes.byref(column))
-        if hr < 0:
-            last_error = "SetSortColumns=0x%08x" % (hr & 0xffffffff)
-        return hr >= 0
+        return _set_modified_sort(folder_view, ascending)
     except Exception as exc:
         last_error = repr(exc)
         return False

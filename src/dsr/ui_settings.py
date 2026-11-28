@@ -111,6 +111,8 @@ class SettingsWindow:
             "v_ai_url": ("ai_url", ""),
             "v_ai_model": ("ai_model", ""),
             "v_ai_key": ("ai_api_key", ""),
+            "v_ai_use_suggestions": ("ai_use_suggestions", True),
+            "v_ai_auto_non_lesson": ("ai_auto_move_non_lesson", False),
             "v_lesson_ai_verify": ("lesson_ai_verify", False),
         }
         for attr, (key, default) in values.items():
@@ -339,14 +341,6 @@ class SettingsWindow:
             bg=CARD, fg=MUTED, font=_font(8), anchor="w", justify="left",
             wraplength=px(540)).pack(anchor="w", padx=px(14),
                                       pady=(0, px(6)))
-        tk.Label(c_ci,
-                 text="开启 IPC 后，程序在首次保存并启用时解压内置 helper，"
-                      "通过 ClassIsland 官方 IPC 获取课程；无需安装配套插件。"
-                      "未开启 IPC 时继续兼容原插件状态文件。IPC 暂不可用时"
-                      "会自动回退到仍在更新的插件快照。",
-                 bg=CARD, fg=MUTED, font=_font(8), anchor="w", justify="left",
-                 wraplength=px(540)).pack(anchor="w", padx=px(14),
-                                           pady=(0, px(6)))
         cirow = tk.Frame(c_ci, bg=CARD)
         cirow.pack(fill="x", padx=px(14), pady=(0, px(12)))
         self.lbl_ci = tk.Label(cirow, text="", bg=CARD, fg=TEXT, font=_font(9),
@@ -355,32 +349,36 @@ class SettingsWindow:
         FlatButton(cirow, "刷新状态", self._refresh_ci_label).pack(side="right")
         self._refresh_ci_label()
 
-        # ---- AI 分类建议
-        c_ai = self._card(wrap, "AI 分类建议")
+        # ---- AI 功能
+        c_ai = self._card(wrap, "AI 功能")
+        ask_threshold, auto_threshold = config.ai_confidence_thresholds(
+            self.cfg)
         self.v_ai_enabled = self._var("ai_enabled")
-        self._check(c_ai, "启用 AI 文件分类建议", self.v_ai_enabled)
+        self._check(c_ai, "启用 AI 功能", self.v_ai_enabled)
         self._setting_entry(c_ai, "接口 URL", "v_ai_url", "ai_url")
         self._setting_entry(c_ai, "模型名称", "v_ai_model", "ai_model")
         self._setting_entry(
             c_ai, "API 密钥", "v_ai_key", "ai_api_key", secret=True)
-        self.v_lesson_ai_verify = self._var("lesson_ai_verify")
+        tk.Label(
+            c_ai,
+            text="使用 OpenAI 兼容的 API 格式，也兼容以 /responses 结尾的 Responses API",
+            bg=CARD, fg=MUTED, font=_font(8), anchor="w", justify="left",
+            wraplength=px(540)).pack(anchor="w", padx=px(14),
+                                      pady=(0, px(12)))
+        self.v_ai_use_suggestions = self._var("ai_use_suggestions")
         self._check(
-            c_ai, "上课时使用 AI 校验当前科目",
-            self.v_lesson_ai_verify)
-        ask_threshold, auto_threshold = config.ai_confidence_thresholds(
-            self.cfg)
-        ask_row = tk.Frame(c_ai, bg=CARD)
-        ask_row.pack(fill="x", padx=px(14), pady=(px(2), px(3)))
-        tk.Label(ask_row, text="上课时 AI 把握程度超过", bg=CARD, fg=TEXT,
-                 font=_font(9)).pack(side="left")
-        self.v_ai_ask_threshold = tk.IntVar(value=ask_threshold)
-        tk.Spinbox(
-            ask_row, from_=0, to=100, width=5,
-            textvariable=self.v_ai_ask_threshold, justify="center",
-            font=_font(9), bg=SOFT, fg=TEXT, relief="flat",
-            highlightthickness=0).pack(side="left", padx=px(6))
-        tk.Label(ask_row, text="% 时，询问当前科目", bg=CARD, fg=MUTED,
-                 font=_font(9)).pack(side="left")
+            c_ai, "使用 AI 建议（非上课时所有归档文件均等待 AI 判断）",
+            self.v_ai_use_suggestions)
+        tk.Label(
+            c_ai,
+            text="移到建议优先级为：文件名关键字 > AI 建议 > 历史归档相似记录",
+            bg=CARD, fg=MUTED, font=_font(8), anchor="w", justify="left",
+            wraplength=px(540)).pack(anchor="w", padx=px(14),
+                                      pady=(0, px(12)))
+        self.v_ai_auto_non_lesson = self._var("ai_auto_move_non_lesson")
+        self._check(
+            c_ai, "非上课时 AI 自动归档（高把握度建议直接移入科目文件夹）",
+            self.v_ai_auto_non_lesson)
         auto_row = tk.Frame(c_ai, bg=CARD)
         auto_row.pack(fill="x", padx=px(14), pady=(px(2), px(5)))
         tk.Label(auto_row, text="非上课时 AI 把握程度超过", bg=CARD, fg=TEXT,
@@ -393,13 +391,26 @@ class SettingsWindow:
             highlightthickness=0).pack(side="left", padx=px(6))
         tk.Label(auto_row, text="% 时，自动归档到 AI 建议科目", bg=CARD,
                  fg=MUTED, font=_font(9)).pack(side="left")
+        self.v_lesson_ai_verify = self._var("lesson_ai_verify")
+        self._check(
+            c_ai, "上课时使用 AI 校验当前科目",
+            self.v_lesson_ai_verify)
+        ask_row = tk.Frame(c_ai, bg=CARD)
+        ask_row.pack(fill="x", padx=px(14), pady=(px(2), px(3)))
+        tk.Label(ask_row, text="上课时 AI 把握程度超过", bg=CARD, fg=TEXT,
+                 font=_font(9)).pack(side="left")
+        self.v_ai_ask_threshold = tk.IntVar(value=ask_threshold)
+        tk.Spinbox(
+            ask_row, from_=0, to=100, width=5,
+            textvariable=self.v_ai_ask_threshold, justify="center",
+            font=_font(9), bg=SOFT, fg=TEXT, relief="flat",
+            highlightthickness=0).pack(side="left", padx=px(6))
+        tk.Label(ask_row, text="% 时，询问当前科目", bg=CARD, fg=MUTED,
+                 font=_font(9)).pack(side="left")
         tk.Label(
             c_ai,
-            text="支持 OpenAI 兼容的 Chat Completions 接口，也兼容以 "
-                 "/responses 结尾的 Responses API。启用后，文件名、来源完整路径"
-                 "和分类名称会发送到所配置的服务；API 密钥保存在本机配置文件中。"
-                 "两个阈值都按“严格大于”生效。自动归档阈值仅用于非上课时；"
-                 "上课时仍只在超过询问阈值后询问，并沿用原来的科目选择流程。",
+            text="AI科目校验功能即每节课第一次自动移动文件后，请求AI根据文件名判断当前科目，"
+                 "并弹窗询问最终科目（适用于调课的情况）",
             bg=CARD, fg=MUTED, font=_font(8), anchor="w", justify="left",
             wraplength=px(540)).pack(anchor="w", padx=px(14),
                                       pady=(0, px(12)))
@@ -787,6 +798,8 @@ class SettingsWindow:
         self.v_ai_url.set("")
         self.v_ai_model.set("")
         self.v_ai_key.set("")
+        self.v_ai_use_suggestions.set(True)
+        self.v_ai_auto_non_lesson.set(False)
         self.v_lesson_ai_verify.set(False)
         self.v_ai_ask_threshold.set(75)
         self.v_ai_auto_move_threshold.set(95)
@@ -826,6 +839,14 @@ class SettingsWindow:
                     "AI 地址无效", "接口 URL 必须以 http:// 或 https:// 开头。",
                     parent=self.win)
                 return
+        if (self.v_ai_auto_non_lesson.get()
+                and not (self.v_ai_enabled.get()
+                         and self.v_ai_use_suggestions.get())):
+            messagebox.showerror(
+                "AI 自动归档设置不完整",
+                "非上课时 AI 自动归档需要同时开启 AI 功能和使用 AI 建议。",
+                parent=self.win)
+            return
         if self.v_lesson_ai_verify.get() and not (
                 self.v_ai_enabled.get()
                 and self.v_lesson.get()
@@ -904,6 +925,10 @@ class SettingsWindow:
         cfg["ai_url"] = ai_url
         cfg["ai_model"] = ai_model
         cfg["ai_api_key"] = str(self.v_ai_key.get() or "").strip()
+        cfg["ai_use_suggestions"] = bool(
+            self.v_ai_use_suggestions.get())
+        cfg["ai_auto_move_non_lesson"] = bool(
+            self.v_ai_auto_non_lesson.get())
         cfg["lesson_ai_verify"] = bool(self.v_lesson_ai_verify.get())
         cfg["lesson_ai_ask_threshold"] = ask_threshold
         cfg["lesson_ai_auto_move_threshold"] = auto_threshold
