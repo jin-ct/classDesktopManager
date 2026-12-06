@@ -209,13 +209,14 @@ class MainWindow:
                                  activebackground="#276749" if paused else "#E8EEF6")
 
         self.list_subjects.delete(0, "end")
-        desktop = cfg.get("desktop_path") or ""
         for n in names:
-            exists = os.path.isdir(os.path.join(desktop, n))
+            folder = config.subject_path(cfg, n)
+            exists = os.path.isdir(folder)
             self.list_subjects.insert(
-                "end", "  %s   %s" % (
+                "end", "  %s   %s  →  %s" % (
                     "[已有]" if exists else "[待建]",
-                    config.short_name(n, 38)))
+                    config.short_name(n, 28),
+                    short_path(folder, 30)))
 
         hist = config.load_history()[-14:]
         self.txt_log.configure(state="normal")

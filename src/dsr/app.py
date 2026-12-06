@@ -109,7 +109,9 @@ class App:
             log_fn=_log, on_state_change=self._on_classisland_state)
         self.lesson_shortcuts = LessonShortcutManager(
             self.desktop, log_fn=_log,
-            use_symlinks=bool(self.cfg.get("lesson_use_symlinks")))
+            use_symlinks=bool(self.cfg.get("lesson_use_symlinks")),
+            path_resolver=lambda subject: config.subject_path(
+                self.cfg, subject))
         self.lesson_shortcuts.clear_stale()
         self._lesson_shortcut_stop = threading.Event()
         self._lesson_shortcut_refresh = threading.Event()
@@ -142,7 +144,7 @@ class App:
         ok = winapi.grant_current_user_access(
             paths.appdata_dir(), recursive=True)
         for name in config.subject_names(self.cfg):
-            folder = os.path.join(self.desktop, name)
+            folder = config.subject_path(self.cfg, name)
             if os.path.isdir(folder):
                 ok = winapi.grant_current_user_access(
                     folder, recursive=True) and ok
@@ -179,7 +181,7 @@ class App:
     def _cleanup_stale_copy_temps(self):
         removed = 0
         for name in config.subject_names(self.cfg):
-            folder = os.path.join(self.desktop, name)
+            folder = config.subject_path(self.cfg, name)
             if os.path.isdir(folder):
                 removed += fileops.cleanup_copy_temps(folder)
         if removed:
@@ -503,7 +505,7 @@ class App:
             _log("打开下载文件夹失败：%r" % (e,))
 
     def open_subject_folder(self, subject):
-        d = os.path.join(self.desktop, subject)
+        d = config.subject_path(self.cfg, subject)
         try:
             os.makedirs(d, exist_ok=True)
             os.startfile(d)                     # noqa: S606
@@ -722,7 +724,8 @@ class App:
         record = {
             "path": path,
             "target": os.path.join(
-                self.desktop, schedule_subject, os.path.basename(path)),
+                config.subject_path(self.cfg, schedule_subject),
+                os.path.basename(path)),
             "size": size,
             "kind": kind,
             "origin": origin,
@@ -846,7 +849,7 @@ class App:
         """Move the first archived file and keep pending cleanup in sync."""
         old_target = str(record.get("target") or "")
         new_target = os.path.join(
-            self.desktop, choice, os.path.basename(old_target))
+            config.subject_path(self.cfg, choice), os.path.basename(old_target))
         pending = None
         old_delete_after = 0
         with self._pending_unlock_lock:
@@ -1377,7 +1380,7 @@ class App:
         compact = bool(self.cfg.get("lesson_compact_reminders", True))
         strong = first_auto or bool(auto and not compact)
         body = [
-            "文件已移入桌面上对应科目文件夹，但您仍然可在「%s」课时"
+            "文件已移入对应科目文件夹，但您仍然可在「%s」课时"
             "通过桌面快捷方式打开" % subject,
         ]
         spec = {
@@ -1440,8 +1443,14 @@ class App:
 
     def _stage_move(self, src, subject, origin="", auto=False,
                     notify=True):
-        target = os.path.join(self.desktop, subject, os.path.basename(src))
-        target_dir = os.path.dirname(target)
+        target_dir = config.subject_path(self.cfg, subject)
+        if (auto
+                and self.cfg.get("prevent_auto_create_subject_folders")
+                and not os.path.isdir(target_dir)):
+            _log("自动归档跳过：科目「%s」文件夹不存在（%s）"
+                 % (subject, target_dir))
+            return "missing-folder"
+        target = os.path.join(target_dir, os.path.basename(src))
         os.makedirs(target_dir, exist_ok=True)
         if winapi.is_admin():
             winapi.grant_current_user_access(target_dir, recursive=True)

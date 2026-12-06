@@ -95,6 +95,8 @@ class SettingsWindow:
             "v_hide_before_delete": ("hide_before_delete", False),
             "v_force": ("force_archive", False),
             "v_hide_dialog_close": ("hide_dialog_close_button", False),
+            "v_prevent_auto_create": (
+                "prevent_auto_create_subject_folders", False),
             "v_disable_personification": (
                 "disable_personification", False),
             "v_downloads": ("watch_downloads", False),
@@ -156,6 +158,8 @@ class SettingsWindow:
         self.v_hide_before_delete = self._var("hide_before_delete")
         self.v_force = self._var("force_archive")
         self.v_hide_dialog_close = self._var("hide_dialog_close_button")
+        self.v_prevent_auto_create = self._var(
+            "prevent_auto_create_subject_folders")
         self.v_disable_personification = self._var("disable_personification")
         self.v_kinds = {}
         _cur_kinds = config.auto_kinds(self.cfg)
@@ -460,8 +464,24 @@ class SettingsWindow:
         self.char_preview_button.pack(
             anchor="w", padx=px(14), pady=(0, px(10)))
 
-        c5 = self._card(wrap, "科目文件夹（桌面上的子文件夹）")
+        c5 = self._card(wrap, "科目文件夹（名称与实际路径可分别设置）")
         self.subjects_card = c5
+        self._check(c5, "禁止自动添加科目文件夹",
+                    self.v_prevent_auto_create)
+        tk.Label(
+            c5,
+            text="勾选后，自动文件移动仅在目标文件夹已经存在时执行；"
+                 "文件夹不存在时保持文件原位，也不显示提醒。",
+            bg=CARD, fg=MUTED, font=_font(8), anchor="w", justify="left",
+            wraplength=px(540)).pack(anchor="w", padx=px(14),
+                                      pady=(0, px(6)))
+        tk.Label(
+            c5,
+            text="程序内名称用于识别和提醒；实际文件夹可位于任意位置。"
+                 "留空时仍使用桌面下的同名文件夹。",
+            bg=CARD, fg=MUTED, font=_font(8), anchor="w", justify="left",
+            wraplength=px(540)).pack(anchor="w", padx=px(14),
+                                      pady=(0, px(6)))
         holder = tk.Frame(c5, bg=CARD)
         holder.pack(fill="both", expand=True, padx=px(14), pady=(px(2), px(6)))
         self.lst = tk.Listbox(holder, bg=SOFT, fg=TEXT, font=_font(10),
@@ -476,12 +496,18 @@ class SettingsWindow:
         self.lst.bind("<Double-Button-1>", lambda e: self._edit_subject())
 
         brow = tk.Frame(c5, bg=CARD)
-        brow.pack(fill="x", padx=px(14), pady=(0, px(12)))
+        brow.pack(fill="x", padx=px(14), pady=(0, px(4)))
         FlatButton(brow, "添加", self._add_subject).pack(side="left")
         FlatButton(brow, "编辑", self._edit_subject).pack(side="left", padx=px(6))
         FlatButton(brow, "删除", self._del_subject, "danger").pack(side="left")
         FlatButton(brow, "从桌面重新读取", self._import_subjects).pack(
             side="left", padx=px(6))
+        pathrow = tk.Frame(c5, bg=CARD)
+        pathrow.pack(fill="x", padx=px(14), pady=(0, px(12)))
+        FlatButton(pathrow, "选择文件夹路径…",
+                   self._pick_subject_path).pack(side="left")
+        FlatButton(pathrow, "恢复桌面默认路径",
+                   self._reset_subject_path).pack(side="left", padx=px(6))
 
         foot = tk.Frame(self.win, bg=BG)
         foot.pack(fill="x", padx=px(14), pady=(0, px(12)))
@@ -625,13 +651,13 @@ class SettingsWindow:
     # ------------------------------------------------------------ 科目
     def _reload_subjects(self):
         self.lst.delete(0, "end")
-        desktop = self.cfg.get("desktop_path") or winapi.get_desktop_path()
         for s in self.cfg.get("subjects", []):
-            exists = os.path.isdir(os.path.join(desktop, s.get("name", "")))
-            kws = "、".join(s.get("keywords", [])[:4])
-            self.lst.insert("end", "%s %s   [%s]" % (
+            folder = config.subject_path(self.cfg, s)
+            exists = os.path.isdir(folder)
+            self.lst.insert("end", "%s %s  →  %s" % (
                 "[已有]" if exists else "[待建]",
-                config.short_name(s.get("name", ""), 24), kws))
+                config.short_name(s.get("name", ""), 22),
+                short_path(folder, 34)))
 
     def _selected(self):
         sel = self.lst.curselection()
@@ -640,7 +666,8 @@ class SettingsWindow:
         return sel[0], self.cfg["subjects"][sel[0]]
 
     def _add_subject(self):
-        name = simpledialog.askstring("添加科目", "科目文件夹名称：", parent=self.win)
+        name = simpledialog.askstring(
+            "添加科目", "程序内显示的科目名称：", parent=self.win)
         if not name or not name.strip():
             return
         name = name.strip()
@@ -657,23 +684,37 @@ class SettingsWindow:
                 entry["keywords"].append(k)
         self.cfg["subjects"].append(entry)
         self._reload_subjects()
+        idx = len(self.cfg["subjects"]) - 1
+        self.lst.selection_set(idx)
+        self.lst.see(idx)
 
     def _edit_subject(self):
         idx, entry = self._selected()
         if entry is None:
             messagebox.showinfo("提示", "请先在列表里选择一个科目。", parent=self.win)
             return
-        name = simpledialog.askstring("编辑科目", "科目文件夹名称：",
+        name = simpledialog.askstring("编辑科目", "程序内显示的科目名称：",
                                       initialvalue=entry.get("name", ""),
                                       parent=self.win)
         if name is None:
+            return
+        name = name.strip()
+        if not name:
+            return
+        if any(i != idx and s.get("name") == name
+               for i, s in enumerate(self.cfg.get("subjects", []))):
+            messagebox.showwarning("重复", "「%s」已经存在了。" % name,
+                                   parent=self.win)
             return
         kws = simpledialog.askstring(
             "关键词", "关键词（用逗号分隔）：",
             initialvalue=",".join(entry.get("keywords", [])), parent=self.win)
         if kws is None:
             return
-        new = config.normalize_subject(name.strip())
+        new = config.normalize_subject({
+            "name": name,
+            "path": entry.get("path", ""),
+        })
         for k in kws.replace("，", ",").split(","):
             k = k.strip()
             if k and k not in new["keywords"]:
@@ -710,6 +751,36 @@ class SettingsWindow:
         self._reload_subjects()
         messagebox.showinfo("完成", "从桌面新增了 %d 个科目文件夹。" % added,
                             parent=self.win)
+
+    def _pick_subject_path(self):
+        from tkinter import filedialog
+        idx, entry = self._selected()
+        if entry is None:
+            messagebox.showinfo("提示", "请先在列表里选择一个科目。",
+                                parent=self.win)
+            return
+        current = config.subject_path(self.cfg, entry)
+        chosen = filedialog.askdirectory(
+            parent=self.win,
+            title="选择「%s」的实际文件夹" % entry.get("name", ""),
+            initialdir=current if os.path.isdir(current) else None)
+        if not chosen:
+            return
+        self.cfg["subjects"][idx]["path"] = os.path.normpath(chosen)
+        self._reload_subjects()
+        self.lst.selection_set(idx)
+        self.lst.see(idx)
+
+    def _reset_subject_path(self):
+        idx, entry = self._selected()
+        if entry is None:
+            messagebox.showinfo("提示", "请先在列表里选择一个科目。",
+                                parent=self.win)
+            return
+        self.cfg["subjects"][idx]["path"] = ""
+        self._reload_subjects()
+        self.lst.selection_set(idx)
+        self.lst.see(idx)
 
     # ------------------------------------------------------------ 动作
     def _preview(self):
@@ -782,6 +853,7 @@ class SettingsWindow:
         self.v_hide_before_delete.set(False)
         self.v_force.set(False)
         self.v_hide_dialog_close.set(False)
+        self.v_prevent_auto_create.set(False)
         self.v_disable_personification.set(False)
         self.v_downloads.set(False)
         self.cfg["downloads_path"] = ""
@@ -897,6 +969,8 @@ class SettingsWindow:
         cfg["force_archive"] = bool(self.v_force.get())
         cfg["hide_dialog_close_button"] = bool(
             self.v_hide_dialog_close.get())
+        cfg["prevent_auto_create_subject_folders"] = bool(
+            self.v_prevent_auto_create.get())
         cfg["disable_personification"] = bool(
             self.v_disable_personification.get())
         kinds = [k for k, _l in config.AUTO_KIND_CHOICES

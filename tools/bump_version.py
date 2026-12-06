@@ -11,9 +11,11 @@ from __future__ import annotations
 import io
 import re
 import sys
+from pathlib import Path
 
-P1 = r"D:\tixing\src\dsr\paths.py"
-P2 = r"D:\tixing\tools\version_info.txt"
+ROOT = Path(__file__).resolve().parent.parent
+P1 = ROOT / "src" / "dsr" / "paths.py"
+P2 = ROOT / "tools" / "version_info.txt"
 
 
 def main():

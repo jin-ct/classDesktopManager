@@ -102,7 +102,8 @@ class FolderPicker:
         # ---- 文件夹列表
         card = Card(wrap)
         card.pack(fill="both", expand=True, pady=(px(10), 0))
-        tk.Label(card, text="放到哪个文件夹（桌面下）", bg=CARD, fg=MUTED,
+        tk.Label(card, text="放到哪个文件夹（已配置科目或桌面文件夹）",
+                 bg=CARD, fg=MUTED,
                  font=_font(9, True)).pack(anchor="w", padx=px(14),
                                            pady=(px(10), px(4)))
         holder = tk.Frame(card, bg=CARD)
@@ -167,13 +168,13 @@ class FolderPicker:
 
     def _reload(self):
         self._names = self._candidates()
-        desktop = self.app.desktop
         self.lst.delete(0, "end")
         for n in self._names:
-            exists = os.path.isdir(os.path.join(desktop, n))
-            self.lst.insert("end", "  %s   %s"
-                            % ("[已有]" if exists else "[待建]",
-                               config.short_name(n, 40)))
+            folder = config.subject_path(self.app.cfg, n)
+            exists = os.path.isdir(folder)
+            self.lst.insert("end", "  %s   %s  →  %s" % (
+                "[已有]" if exists else "[待建]",
+                config.short_name(n, 32), short_path(folder, 30)))
         self.lst.selection_clear(0, "end")
         self.lst.yview_moveto(0)
         self._on_select()

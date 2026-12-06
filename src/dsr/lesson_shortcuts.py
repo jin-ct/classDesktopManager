@@ -39,12 +39,14 @@ class LessonShortcutManager:
     """Owns only the .lnk files it created and can remove them exactly."""
 
     def __init__(self, desktop, manifest_path=None, log_fn=None,
-                 runner=None, use_symlinks=False, symlinker=None):
+                 runner=None, use_symlinks=False, symlinker=None,
+                 path_resolver=None):
         self.desktop = os.path.abspath(desktop)
         self.manifest_path = manifest_path or paths.lesson_shortcuts_path()
         self._log = log_fn or (lambda _message: None)
         self._runner = runner or self._run_powershell
         self._symlinker = symlinker or os.symlink
+        self._path_resolver = path_resolver
         self.use_symlinks = bool(use_symlinks)
         self._lock = threading.RLock()
         self._created = []
@@ -81,7 +83,7 @@ class LessonShortcutManager:
             else:
                 had_links = bool(self._created)
                 self._clear_locked()
-            folder = os.path.join(self.desktop, str(subject or "").strip())
+            folder = self._subject_directory(subject)
             if not subject or not os.path.isdir(folder):
                 if had_links:
                     winapi.refresh_desktop()
@@ -160,6 +162,17 @@ class LessonShortcutManager:
                 if not desktopview.sort_desktop_by_modified(ascending=True):
                     self._log("无法通过 Shell 视图设置桌面修改日期排序")
             return list(self._created)
+
+    def _subject_directory(self, subject):
+        if self._path_resolver is not None:
+            try:
+                resolved = self._path_resolver(str(subject or "").strip())
+                if resolved:
+                    return os.path.abspath(resolved)
+            except Exception as exc:  # noqa: BLE001
+                self._log("无法解析科目文件夹路径：%r" % (exc,))
+        return os.path.abspath(
+            os.path.join(self.desktop, str(subject or "").strip()))
 
     def _match_shortcut_times(self):
         """Give each .lnk its original file's modified time for shell sorting."""

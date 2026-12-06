@@ -112,6 +112,9 @@ def main():
           config.DEFAULTS.get("disable_personification") is False)
     check("对话框关闭按钮默认显示",
           config.DEFAULTS.get("hide_dialog_close_button") is False)
+    check("禁止自动添加科目文件夹默认关闭",
+          config.DEFAULTS.get(
+              "prevent_auto_create_subject_folders") is False)
     check("IPC 联动默认关闭",
           config.DEFAULTS.get("classisland_ipc") is False)
     check("课时快捷方式默认关闭",
@@ -190,6 +193,8 @@ def main():
     check("设置页提供隐藏延迟删除和自动归档额外链接选项",
           settings.v_hide_before_delete.get() is False
           and settings.v_auto_extra.get() is False)
+    check("设置页提供禁止自动添加科目文件夹选项",
+          settings.v_prevent_auto_create.get() is False)
     check("设置页提供 AI 地址、模型、密钥和课程校验",
           settings.v_ai_enabled.get() is False
           and settings.v_ai_url.get() == ""

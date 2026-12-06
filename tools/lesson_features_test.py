@@ -485,7 +485,7 @@ def main():
         app._move_file(
             os.path.join(desktop, "测试.pdf"), "数学", "桌面", True)
         expected = (
-            "文件已移入桌面上对应科目文件夹，但您仍然可在「数学」课时"
+            "文件已移入对应科目文件夹，但您仍然可在「数学」课时"
             "通过桌面快捷方式打开")
         check("自动归档完成文案符合要求",
               completed["spec"]["body"] == [expected],

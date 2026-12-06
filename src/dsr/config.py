@@ -124,7 +124,8 @@ DEFAULTS = {
     "show_open_button": True,
     "watch_interval": 1.0,
     "paused": False,
-    "subjects": [],              # [{"name": "...", "keywords": [...]}]
+    "subjects": [],              # [{"name": "...", "path": "...", "keywords": [...]}]
+    "prevent_auto_create_subject_folders": False,  # 自动归档不创建缺失目录
     "auto_kinds": ["office", "image"],   # 自动关注的文件大类
     "ask_unknown": True,         # 认不出科目时弹气泡询问放哪个文件夹
     "hide_before_delete": False,  # 复制校验后先隐藏原文件，稍后再删除
@@ -216,18 +217,21 @@ def save(cfg):
 
 # --------------------------------------------------------------- 科目列表
 def normalize_subject(entry):
-    """把字符串或 dict 统一成 {"name":..., "keywords":[...]}。"""
+    """把字符串或 dict 统一成科目配置。"""
     if isinstance(entry, str):
         name = entry.strip()
         kws = list(DEFAULT_KEYWORDS.get(name, []))
         if name and name not in kws:
             kws.insert(0, name)
-        return {"name": name, "keywords": kws}
+        return {"name": name, "path": "", "keywords": kws}
+    if not isinstance(entry, dict):
+        entry = {}
     name = str(entry.get("name", "")).strip()
+    folder_path = str(entry.get("path", "") or "").strip()
     kws = [str(k).strip() for k in entry.get("keywords", []) if str(k).strip()]
     if name and name not in kws:
         kws.insert(0, name)
-    return {"name": name, "keywords": kws}
+    return {"name": name, "path": folder_path, "keywords": kws}
 
 
 def build_default_subjects(desktop_path=None):
@@ -256,11 +260,35 @@ def subject_names(cfg):
     return [s["name"] for s in cfg.get("subjects", []) if s.get("name")]
 
 
+def subject_entry(cfg, name):
+    """Return the configured subject record for a display name."""
+    for entry in cfg.get("subjects", []):
+        if isinstance(entry, dict) and entry.get("name") == name:
+            return entry
+    return None
+
+
+def subject_path(cfg, subject):
+    """Resolve a subject's actual folder path.
+
+    ``path`` is the optional full path selected by the user. An empty value
+    keeps the historical behavior of using a same-named desktop folder.
+    ``subject`` may be a display name or the normalized subject record.
+    """
+    entry = subject if isinstance(subject, dict) else subject_entry(cfg, subject)
+    name = str((entry or {}).get("name") or subject or "").strip()
+    custom = str((entry or {}).get("path") or "").strip()
+    if custom:
+        custom = os.path.expandvars(os.path.expanduser(custom))
+        return os.path.normpath(custom)
+    desktop = cfg.get("desktop_path") or paths_os_desktop()
+    return os.path.normpath(os.path.join(desktop, name))
+
+
 def subject_exists(cfg, name):
     if not name:
         return False
-    desktop = cfg.get("desktop_path") or paths_os_desktop()
-    return os.path.isdir(os.path.join(desktop, name))
+    return os.path.isdir(subject_path(cfg, name))
 
 
 def ai_confidence_thresholds(cfg):
