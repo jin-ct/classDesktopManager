@@ -1186,7 +1186,7 @@ class App:
         if not result:
             _log("AI 单文件校验：请求失败或无有效结果，保持 %s 的现有位置"
                  % source_path)
-            self._apply_ai_file_choice(key, None)
+            self._apply_ai_file_choice(key, None, keep=True)
             return
         ai_subject = str(result["subject"])
         confidence = result["confidence"]
@@ -1206,7 +1206,7 @@ class App:
         _log("AI 单文件校验：返回科目=%s，把握程度=%d%%，未超过独立阈值"
              " %d%%，保持当前科目 %s" % (
                  ai_subject, round(confidence), threshold, current_subject))
-        self._apply_ai_file_choice(key, None)
+        self._apply_ai_file_choice(key, None, keep=True)
 
     def _show_ai_file_choice(self, check_key, current_subject,
                              ai_subject, confidence):
@@ -1229,7 +1229,8 @@ class App:
             "body": [
                 "《%s》" % config.short_name(name, 34),
                 "AI 判断该文件可能不属于「%s」，请选择用于该文件的"
-                "自动移动科目。" % current_subject,
+                "自动移动科目；选择「都不是」会取消移动并放回桌面。"
+                % current_subject,
             ],
             "hint": "AI 建议：%s · 把握程度 %d%%" % (
                 ai_subject, round(confidence)),
@@ -1259,7 +1260,7 @@ class App:
             spec, duration=0, on_action=action, centered=True,
             overlay=True, closable_override=False)
 
-    def _apply_ai_file_choice(self, check_key, choice):
+    def _apply_ai_file_choice(self, check_key, choice, keep=False):
         """Apply a decision to one file only; lesson-wide state is untouched."""
         with self._ai_lesson_lock:
             pending = self._ai_file_state("_ai_file_pending", dict)
@@ -1278,13 +1279,22 @@ class App:
             record.get("target_subject")
             or record.get("schedule_subject") or "")
         target = str(record.get("target") or "")
+        label = ("保持当前位置"
+                 if keep or choice else "都不是，取消移动并放回桌面")
         _log("AI 单文件校验选择：%s -> %s" % (
             os.path.basename(str(record.get("path") or target)),
-            choice or "保持当前位置"))
-        if not choice or choice == current_subject:
-            if not choice:
-                _log("AI 单文件校验：该文件保持在「%s」，不影响其他文件"
-                     % current_subject)
+            choice or label))
+        if keep or choice == current_subject:
+            return
+        if not choice:
+            source = str(record.get("path") or "")
+            if not target or not source:
+                _log("AI 单文件校验：缺少归档或原位置记录，无法取消移动")
+                return
+            _log("AI 单文件校验：取消该文件的本次归档 %s → %s，"
+                 "仅恢复该文件，不影响其他文件" % (current_subject, source))
+            self._release_pending_source(source)
+            self._spawn(self._undo_move, target, source, current_subject)
             return
         if not target or not os.path.isfile(target):
             _log("AI 单文件校验：归档文件已不存在，无法单独纠正 %s → %s"

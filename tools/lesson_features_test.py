@@ -1229,10 +1229,14 @@ def main():
             "桌面", "", {"subject": "数学", "window": "file-none"},
             "数学")
         completed["on_action"]("ai_none", PromptWindow())
-        check("单文件选择都不是会保留当前归档且不影响其他文件",
-              os.path.isfile(os.path.join(desktop, "数学", "单文件选择都不是.pdf"))
+        check("单文件选择都不是会取消归档并把该文件放回桌面",
+              os.path.isfile(none_path)
+              and not os.path.exists(
+                  os.path.join(desktop, "数学", "单文件选择都不是.pdf"))
+              and open(none_path, "rb").read() == b"single-file-ai"
               and not app._ai_file_asking
-              and app._ai_lesson_choices == {})
+              and app._ai_lesson_choices == {}
+              and completed["spec"]["title"] == "已取消归档")
 
         clear_file_ai_state()
         file_ai_calls[:] = []
