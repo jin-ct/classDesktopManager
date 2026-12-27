@@ -50,6 +50,7 @@ def main():
     check("AI 配置默认关闭",
           config.DEFAULTS["ai_enabled"] is False
           and config.DEFAULTS["lesson_ai_verify"] is False
+          and config.DEFAULTS["lesson_ai_verify_each_file"] is False
           and config.DEFAULTS["ai_url"] == ""
           and config.DEFAULTS["ai_model"] == "")
     check("AI 建议默认启用且非上课自动归档默认关闭",
@@ -62,6 +63,14 @@ def main():
               "lesson_ai_ask_threshold": 90,
               "lesson_ai_auto_move_threshold": 80,
           }) == (90, 80))
+    check("单文件 AI 校验默认关闭且拥有独立阈值",
+          config.DEFAULTS["lesson_ai_file_ask_threshold"] == 75
+          and config.ai_file_confidence_threshold({}) == 75
+          and config.ai_file_confidence_threshold({
+              "lesson_ai_ask_threshold": 20,
+              "lesson_ai_file_ask_threshold": 91,
+              "lesson_ai_auto_move_threshold": 30,
+          }) == 91)
     captured = {}
 
     def opener(request, timeout):

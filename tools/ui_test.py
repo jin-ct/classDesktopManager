@@ -205,6 +205,9 @@ def main():
           and settings.v_lesson_ai_verify.get() is False
           and settings.v_ai_ask_threshold.get() == 75
           and settings.v_ai_auto_move_threshold.get() == 95)
+    check("设置页提供逐文件 AI 校验与独立阈值",
+          settings.v_lesson_ai_verify_each_file.get() is False
+          and settings.v_ai_file_ask_threshold.get() == 75)
     settings.v_sound.set(False)
     settings.show()
     check("再次聚焦不会丢弃未保存草稿", settings.v_sound.get() is False)

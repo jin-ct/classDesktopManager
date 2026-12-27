@@ -126,6 +126,12 @@ class App:
         self._ai_lesson_pending = {}
         self._ai_lesson_asking = set()
         self._ai_lesson_checked = set()
+        self._ai_lesson_deferred = {}
+        self._ai_file_pending = {}
+        self._ai_file_asking = set()
+        self._ai_file_checked = set()
+        self._ai_file_choices = {}
+        self._ai_file_subject_checked = set()
 
         self.main_window = None
         self.settings_window = None
@@ -701,19 +707,43 @@ class App:
             with self._ai_lesson_lock:
                 choice_known = lesson_key in self._ai_lesson_choices
                 lesson_choice = self._ai_lesson_choices.get(lesson_key)
+                subject_check_pending = bool(
+                    lesson_key in self._ai_lesson_checked
+                    and not choice_known)
             if choice_known:
                 if lesson_choice:
-                    self._spawn(
-                        self._move_file, path, lesson_choice, origin, True)
+                    if self._ai_file_enabled():
+                        self._spawn(
+                            self._move_file_then_validate_file,
+                            path, size, kind, origin, reason, lesson_info,
+                            lesson_choice)
+                    else:
+                        self._spawn(
+                            self._move_file, path, lesson_choice, origin, True)
                 else:
                     self._show_file_bubble(
                         path, size, subject, reason, origin, kind)
+                return
+            if self._ai_file_enabled() and subject_check_pending:
+                # With both AI checks enabled the lesson-level decision owns
+                # the effective subject. Hold later files until that decision
+                # exists, so they are never sent to the timetable folder and
+                # then moved a second time before the lesson is confirmed.
+                self._defer_ai_lesson_file(
+                    lesson_key, path, size, kind, origin, reason, lesson_info)
                 return
             if (self._ai_lesson_enabled()
                     and self._claim_lesson_ai_check(lesson_key)):
                 self._spawn(
                     self._move_first_file_then_validate,
                     path, size, kind, origin, reason, lesson_info)
+                return
+            if self._ai_file_enabled():
+                _log("AI 单文件校验：先自动归档 %s → %s，再单独校验该文件"
+                     % (name, subject))
+                self._spawn(
+                    self._move_file_then_validate_file,
+                    path, size, kind, origin, reason, lesson_info, subject)
                 return
             _log("自动归档：%s（来源 %s）→ %s（ClassIsland 当前课程）"
                  % (name, origin, subject))
@@ -744,6 +774,18 @@ class App:
         return bool(self.cfg.get("ai_enabled")
                     and self.cfg.get("lesson_ai_verify"))
 
+    def _ai_file_enabled(self):
+        return bool(self.cfg.get("ai_enabled")
+                    and self.cfg.get("lesson_ai_verify_each_file"))
+
+    def _ai_file_state(self, name, factory):
+        """Lazily create per-file AI state for lightweight/test App objects."""
+        state = getattr(self, name, None)
+        if state is None:
+            state = factory()
+            setattr(self, name, state)
+        return state
+
     def _claim_lesson_ai_check(self, lesson_key):
         """Claim the single AI validation slot for this lesson window."""
         with self._ai_lesson_lock:
@@ -765,6 +807,10 @@ class App:
         if status not in ("done", "pending", "hidden"):
             _log("AI 课程校验：首份文件未完成自动归档，本节课不再请求 AI"
                  "（状态=%s）" % status)
+            if self._ai_file_enabled():
+                # Do not leave later files waiting forever when the file that
+                # owned the lesson-level check could not be archived.
+                self._fallback_ai_lesson(lesson_key)
             return
         record = {
             "path": path,
@@ -776,8 +822,12 @@ class App:
             "origin": origin,
             "reason": reason,
             "schedule_subject": schedule_subject,
+            "target_subject": schedule_subject,
             "move_status": status,
         }
+        # The lesson-level request below validates this file's subject. The
+        # per-file validator must not ask about the very same file again.
+        self._mark_file_subject_checked(record)
         _log("AI 课程校验：首份文件自动归档结束，开始本节课唯一一次 AI 请求")
         self._request_ai_lesson_check(
             lesson_key, schedule_subject, record)
@@ -787,6 +837,8 @@ class App:
         if not self._ai_lesson_enabled():
             _log("AI 课程校验：AI 总开关或课程校验开关已关闭，跳过")
             return
+        source = record or {}
+        self._mark_file_subject_checked(source)
         with self._ai_lesson_lock:
             if (lesson_key in self._ai_lesson_choices
                     or lesson_key in self._ai_lesson_asking):
@@ -800,7 +852,6 @@ class App:
         client = ai_suggest.AIClient(
             self.cfg.get("ai_url"), self.cfg.get("ai_model"),
             self.cfg.get("ai_api_key"))
-        source = record or {}
         try:
             result = client.suggest(
                 os.path.basename(source.get("path") or ""),
@@ -889,9 +940,20 @@ class App:
             elif choice != scheduled:
                 _log("AI 课程校验：首份归档文件已不存在，无法纠正 %s → %s"
                      % (scheduled, choice))
+        self._resume_deferred_ai_lesson_files(lesson_key)
 
     def _relocate_lesson_file(self, record, choice, scheduled):
         """Move the first archived file and keep pending cleanup in sync."""
+        self._relocate_ai_archived_file(
+            record, choice, scheduled, "AI 课程校验：首份文件")
+
+    def _relocate_ai_file(self, record, choice, current_subject):
+        """Move one individually corrected file and update its cleanup job."""
+        self._relocate_ai_archived_file(
+            record, choice, current_subject, "AI 单文件校验：文件")
+
+    def _relocate_ai_archived_file(
+            self, record, choice, current_subject, log_prefix):
         old_target = str(record.get("target") or "")
         new_target = os.path.join(
             config.subject_path(self.cfg, choice), os.path.basename(old_target))
@@ -909,8 +971,8 @@ class App:
                     time.monotonic() + 30, old_delete_after)
 
         status = self._move_file(
-            old_target, choice, scheduled or record.get("origin") or "桌面",
-            True)
+            old_target, choice,
+            current_subject or record.get("origin") or "桌面", True)
         if status in ("done", "pending", "hidden"):
             if pending is not None:
                 with self._pending_unlock_lock:
@@ -925,8 +987,8 @@ class App:
                     else:
                         pending.pop("delete_after", None)
                 self._unlock_event.set()
-            _log("AI 课程校验：首份文件纠正完成 %s（状态=%s）"
-                 % (new_target, status))
+            _log("%s纠正完成 %s（状态=%s）"
+                 % (log_prefix, new_target, status))
             return
         if pending is not None:
             with self._pending_unlock_lock:
@@ -935,14 +997,303 @@ class App:
                 else:
                     pending.pop("delete_after", None)
             self._unlock_event.set()
-        _log("AI 课程校验：首份文件纠正失败 %s → %s（状态=%s）"
-             % (scheduled, choice, status))
+        _log("%s纠正失败 %s → %s（状态=%s）"
+             % (log_prefix, current_subject, choice, status))
 
     def _fallback_ai_lesson(self, lesson_key):
         with self._ai_lesson_lock:
             self._ai_lesson_pending.pop(lesson_key, None)
             self._ai_lesson_choices[lesson_key] = None
             self._ai_lesson_asking.discard(lesson_key)
+        self._resume_deferred_ai_lesson_files(lesson_key)
+
+    # ---------------------------------------------- AI 单文件校验
+    def _ai_file_check_key(self, record):
+        """Return a stable identity for one archived file validation job."""
+        if not isinstance(record, dict):
+            return ""
+        cached = record.get("_ai_file_check_key")
+        if cached:
+            return cached
+        target = str(record.get("target") or "")
+        source = str(record.get("path") or target)
+        if not source:
+            return ""
+        identity = os.path.normcase(os.path.abspath(source))
+        try:
+            stat = os.stat(target)
+        except (OSError, ValueError):
+            pass
+        else:
+            identity = "%s|%s|%s|%s|%s" % (
+                os.path.normcase(os.path.abspath(target)),
+                stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns,
+                getattr(stat, "st_ino", 0))
+        record["_ai_file_check_key"] = identity
+        return identity
+
+    def _mark_file_subject_checked(self, record):
+        key = self._ai_file_check_key(record)
+        if not key:
+            return
+        checked = self._ai_file_state(
+            "_ai_file_subject_checked", set)
+        with self._ai_lesson_lock:
+            checked.add(key)
+            if len(checked) > 200:
+                for old_key in list(checked)[:-100]:
+                    checked.discard(old_key)
+
+    def _defer_ai_lesson_file(self, lesson_key, path, size, kind,
+                              origin, reason, info):
+        deferred = self._ai_file_state("_ai_lesson_deferred", dict)
+        source_key = os.path.normcase(os.path.abspath(path))
+        with self._ai_lesson_lock:
+            choices = self._ai_file_state("_ai_lesson_choices", dict)
+            if lesson_key in choices:
+                # The worker may have completed the subject check between the
+                # handler's first lock and this method. Dispatch immediately
+                # instead of enqueuing after the resume pass has already run.
+                resolved = True
+                choice = choices.get(lesson_key)
+            else:
+                resolved = False
+                choice = None
+                queue = deferred.setdefault(lesson_key, [])
+                if any(os.path.normcase(os.path.abspath(item[0]))
+                       == source_key for item in queue):
+                    return
+                queue.append((
+                    path, size, kind, origin, reason, dict(info or {})))
+        if resolved:
+            self._dispatch_after_lesson_subject(
+                path, size, kind, origin, reason, info, choice)
+            return
+        _log("AI 单文件校验：等待当前科目校验完成后再处理 %s"
+             % os.path.basename(path))
+
+    def _dispatch_after_lesson_subject(
+            self, path, size, kind, origin, reason, info, choice):
+        if choice:
+            _log("AI 单文件校验：当前科目已确认，恢复自动归档 %s → %s"
+                 % (os.path.basename(path), choice))
+            if self._ai_file_enabled():
+                self._spawn(
+                    self._move_file_then_validate_file,
+                    path, size, kind, origin, reason, info, choice)
+            else:
+                self._spawn(
+                    self._move_file, path, choice, origin, True)
+            return
+        subject = str((info or {}).get("subject") or "")
+        _log("AI 单文件校验：当前科目未启用自动移动，恢复普通提醒 %s"
+             % os.path.basename(path))
+        self._show_file_bubble(path, size, subject, reason, origin, kind)
+
+    def _resume_deferred_ai_lesson_files(self, lesson_key):
+        """Dispatch files that arrived while the lesson subject was checking."""
+        deferred = getattr(self, "_ai_lesson_deferred", None)
+        if not deferred:
+            return
+        with self._ai_lesson_lock:
+            queued = deferred.pop(lesson_key, [])
+            choice = self._ai_lesson_choices.get(lesson_key)
+        for path, size, kind, origin, reason, info in queued:
+            self._dispatch_after_lesson_subject(
+                path, size, kind, origin, reason, info, choice)
+
+    def _move_file_then_validate_file(
+            self, path, size, kind, origin, reason, info,
+            destination_subject=None):
+        name = os.path.basename(path)
+        schedule_subject = str((info or {}).get("subject") or "")
+        destination = str(
+            destination_subject or schedule_subject)
+        if not destination:
+            _log("AI 单文件校验：缺少目标科目，跳过 %s" % name)
+            return
+        _log("AI 单文件校验：先自动归档 %s → %s" % (name, destination))
+        status = self._move_file(path, destination, origin, True)
+        if status not in ("done", "pending", "hidden"):
+            _log("AI 单文件校验：文件未完成自动归档，跳过（%s，状态=%s）"
+                 % (name, status))
+            return
+        record = {
+            "path": path,
+            "target": os.path.join(
+                config.subject_path(self.cfg, destination), name),
+            "size": size,
+            "kind": kind,
+            "origin": origin,
+            "reason": reason,
+            "schedule_subject": schedule_subject or destination,
+            "target_subject": destination,
+            "move_status": status,
+        }
+        _log("AI 单文件校验：归档结束，开始校验 %s 是否属于 %s"
+             % (name, destination))
+        self._request_ai_file_check(record)
+
+    def _request_ai_file_check(self, record):
+        """Ask AI about one already archived file against its actual target."""
+        if not self._ai_file_enabled():
+            _log("AI 单文件校验：AI 总开关或单文件校验开关已关闭，跳过")
+            return
+        if not isinstance(record, dict):
+            return
+        key = self._ai_file_check_key(record)
+        pending = self._ai_file_state("_ai_file_pending", dict)
+        asking = self._ai_file_state("_ai_file_asking", set)
+        checked = self._ai_file_state("_ai_file_checked", set)
+        already_subject_checked = self._ai_file_state(
+            "_ai_file_subject_checked", set)
+        with self._ai_lesson_lock:
+            if (record.get("subject_checked")
+                    or key in already_subject_checked):
+                _log("AI 单文件校验：该文件已经校验过科目，跳过重复校验 %s"
+                     % os.path.basename(str(record.get("path") or "")))
+                return
+            if key in checked:
+                _log("AI 单文件校验：该文件已请求过，跳过重复请求 %s"
+                     % os.path.basename(str(record.get("path") or "")))
+                return
+            checked.add(key)
+            if len(checked) > 200:
+                for old_key in list(checked)[:-100]:
+                    checked.discard(old_key)
+            pending[key] = record
+            asking.add(key)
+
+        current_subject = str(
+            record.get("target_subject")
+            or record.get("schedule_subject") or "")
+        source_path = str(record.get("path") or "")
+        _log("AI 单文件校验：当前科目=%s，可选分类=%s，校验文件=%s"
+             % (current_subject, ", ".join(config.subject_names(self.cfg)),
+                os.path.basename(source_path)))
+        client = ai_suggest.AIClient(
+            self.cfg.get("ai_url"), self.cfg.get("ai_model"),
+            self.cfg.get("ai_api_key"))
+        try:
+            result = client.suggest(
+                os.path.basename(source_path),
+                os.path.abspath(source_path or current_subject),
+                config.subject_names(self.cfg),
+            )
+        except Exception as exc:  # noqa: BLE001
+            _log("AI 单文件校验请求失败：%s" % exc)
+            result = None
+        if not result:
+            _log("AI 单文件校验：请求失败或无有效结果，保持 %s 的现有位置"
+                 % source_path)
+            self._apply_ai_file_choice(key, None)
+            return
+        ai_subject = str(result["subject"])
+        confidence = result["confidence"]
+        if ai_subject.strip() == current_subject.strip():
+            _log("AI 单文件校验：AI 科目与当前科目一致（把握程度=%d%%），"
+                 "不提醒并保留 %s" % (round(confidence), ai_subject))
+            self._apply_ai_file_choice(key, current_subject)
+            return
+        threshold = config.ai_file_confidence_threshold(self.cfg)
+        if confidence > threshold:
+            _log("AI 单文件校验：返回科目=%s，把握程度=%d%%，超过独立阈值"
+                 " %d%%，全屏询问该文件" % (
+                     ai_subject, round(confidence), threshold))
+            self._show_ai_file_choice(
+                key, current_subject, ai_subject, confidence)
+            return
+        _log("AI 单文件校验：返回科目=%s，把握程度=%d%%，未超过独立阈值"
+             " %d%%，保持当前科目 %s" % (
+                 ai_subject, round(confidence), threshold, current_subject))
+        self._apply_ai_file_choice(key, None)
+
+    def _show_ai_file_choice(self, check_key, current_subject,
+                             ai_subject, confidence):
+        with self._ai_lesson_lock:
+            pending = getattr(self, "_ai_file_pending", {})
+            asking = getattr(self, "_ai_file_asking", set())
+            if check_key not in asking:
+                return
+            record = pending.get(check_key, {})
+        name = os.path.basename(str(
+            record.get("path") or record.get("target") or ""))
+        scheduled = str(
+            record.get("schedule_subject") or current_subject)
+        if current_subject.strip() == scheduled.strip():
+            current_label = "课表：%s" % current_subject
+        else:
+            current_label = "当前：%s" % current_subject
+        spec = {
+            "title": "确认该文件的自动移动科目",
+            "body": [
+                "《%s》" % config.short_name(name, 34),
+                "AI 判断该文件可能不属于「%s」，请选择用于该文件的"
+                "自动移动科目。" % current_subject,
+            ],
+            "hint": "AI 建议：%s · 把握程度 %d%%" % (
+                ai_subject, round(confidence)),
+            "buttons": [
+                {"id": "ai_none", "text": "都不是", "kind": "ghost"},
+                {"id": "lesson_schedule",
+                 "text": current_label, "kind": "primary"},
+                {"id": "lesson_ai",
+                 "text": "AI：%s" % ai_subject, "kind": "primary"},
+            ],
+            "accent": "#2B6CB0",
+        }
+
+        def action(aid, win):
+            if aid in ("lesson_schedule", "file_schedule"):
+                choice = current_subject
+            elif aid in ("lesson_ai", "file_ai"):
+                choice = ai_subject
+            elif aid == "ai_none":
+                choice = None
+            else:
+                return
+            win.begin_close()
+            self._apply_ai_file_choice(check_key, choice)
+
+        self._show(
+            spec, duration=0, on_action=action, centered=True,
+            overlay=True, closable_override=False)
+
+    def _apply_ai_file_choice(self, check_key, choice):
+        """Apply a decision to one file only; lesson-wide state is untouched."""
+        with self._ai_lesson_lock:
+            pending = self._ai_file_state("_ai_file_pending", dict)
+            asking = self._ai_file_state("_ai_file_asking", set)
+            choices = self._ai_file_state("_ai_file_choices", dict)
+            record = pending.pop(check_key, None)
+            asking.discard(check_key)
+            choices[check_key] = choice or None
+            if len(choices) > 200:
+                for old_key in list(choices)[:-100]:
+                    choices.pop(old_key, None)
+        if record is None:
+            _log("AI 单文件校验：找不到待处理的文件记录，忽略本次选择")
+            return
+        current_subject = str(
+            record.get("target_subject")
+            or record.get("schedule_subject") or "")
+        target = str(record.get("target") or "")
+        _log("AI 单文件校验选择：%s -> %s" % (
+            os.path.basename(str(record.get("path") or target)),
+            choice or "保持当前位置"))
+        if not choice or choice == current_subject:
+            if not choice:
+                _log("AI 单文件校验：该文件保持在「%s」，不影响其他文件"
+                     % current_subject)
+            return
+        if not target or not os.path.isfile(target):
+            _log("AI 单文件校验：归档文件已不存在，无法单独纠正 %s → %s"
+                 % (current_subject, choice))
+            return
+        _log("AI 单文件校验：单独纠正该文件 %s → %s"
+             % (current_subject, choice))
+        self._spawn(
+            self._relocate_ai_file, record, choice, current_subject)
 
     def _route_ai_file_suggestion(self, path, size, kind, origin,
                                   fallback_subject, fallback_reason, ask,

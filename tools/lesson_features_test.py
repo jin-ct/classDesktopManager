@@ -1110,6 +1110,225 @@ def main():
         check("非上课自动归档阈值可在设置中调整",
               not auto_moves)
 
+        # ---- 逐文件 AI 校验：独立阈值、独立移动与双开关顺序
+        saved_file_cfg = {
+            key: app.cfg.get(key) for key in (
+                "ai_enabled", "lesson_ai_verify",
+                "lesson_ai_verify_each_file", "lesson_ai_ask_threshold",
+                "lesson_ai_file_ask_threshold",
+                "lesson_ai_auto_move_threshold",
+                "classisland_enabled", "classisland_auto",
+                "detect_mode",
+            )
+        }
+        saved_file_move = app._move_file
+        saved_file_spawn = app._spawn
+        direct_spawn = lambda fn, *args, **kwargs: fn(*args, **kwargs)
+        file_ai_results = []
+        file_ai_calls = []
+
+        class ScriptedFileAI:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def suggest(self, name, *_args, **_kwargs):
+                file_ai_calls.append(name)
+                subject, confidence = file_ai_results.pop(0)
+                return {"subject": subject, "confidence": confidence}
+
+        def lesson_file(name, content=b"single-file-ai"):
+            path = os.path.join(desktop, name)
+            with open(path, "wb") as handle:
+                handle.write(content)
+            return path
+
+        def clear_file_ai_state():
+            app._ai_lesson_choices = {}
+            app._ai_lesson_pending = {}
+            app._ai_lesson_asking = set()
+            app._ai_lesson_checked = set()
+            app._ai_lesson_deferred = {}
+            app._ai_file_pending = {}
+            app._ai_file_asking = set()
+            app._ai_file_checked = set()
+            app._ai_file_choices = {}
+            app._ai_file_subject_checked = set()
+
+        app.cfg.update({
+            "ai_enabled": True,
+            "lesson_ai_verify": False,
+            "lesson_ai_verify_each_file": True,
+            "lesson_ai_ask_threshold": 10,
+            "lesson_ai_file_ask_threshold": 80,
+            "lesson_ai_auto_move_threshold": 95,
+        })
+        app._move_file = old_move
+        app._spawn = direct_spawn
+        clear_file_ai_state()
+        ai_suggest.AIClient = ScriptedFileAI
+
+        boundary_path = lesson_file("单文件阈值边界.pdf")
+        file_ai_results.append(("英语", 80))
+        app._move_file_then_validate_file(
+            boundary_path, os.path.getsize(boundary_path), "office",
+            "桌面", "", {"subject": "数学", "window": "file-boundary"},
+            "数学")
+        boundary_target = os.path.join(desktop, "数学", "单文件阈值边界.pdf")
+        check("单文件校验先按课表移动，再用独立阈值判断（等于阈值不询问）",
+              os.path.isfile(boundary_target)
+              and not os.path.exists(boundary_path)
+              and not app._ai_file_asking
+              and completed["spec"]["title"] != "确认该文件的自动移动科目"
+              and len(file_ai_calls) == 1,
+              repr(file_ai_calls))
+
+        same_path = lesson_file("单文件科目一致.pdf")
+        file_ai_results.append(("数学", 5))
+        app._move_file_then_validate_file(
+            same_path, os.path.getsize(same_path), "office",
+            "桌面", "", {"subject": "数学", "window": "file-same"},
+            "数学")
+        check("AI 判断文件属于当前科目时不弹窗也不移动",
+              os.path.isfile(os.path.join(desktop, "数学", "单文件科目一致.pdf"))
+              and not app._ai_file_asking
+              and len(file_ai_calls) == 2)
+
+        app.cfg["lesson_ai_file_ask_threshold"] = 60
+        mismatch_path = lesson_file("单文件需要纠正.pdf")
+        file_ai_results.append(("英语", 88))
+        app._move_file_then_validate_file(
+            mismatch_path, os.path.getsize(mismatch_path), "office",
+            "桌面", "", {"subject": "数学", "window": "file-mismatch"},
+            "数学")
+        prompt_text = " ".join(
+            [completed["spec"]["title"], completed["spec"]["hint"]]
+            + list(completed["spec"]["body"]))
+        check("单文件 AI 超过独立阈值后全屏询问该文件",
+              completed["centered"] and completed["overlay"]
+              and completed["closable_override"] is False
+              and completed["duration"] == 0
+              and "该文件" in prompt_text and "自动移动" in prompt_text
+              and "数学" in prompt_text and "英语" in prompt_text
+              and len(app._ai_file_asking) == 1)
+        completed["on_action"]("lesson_ai", PromptWindow())
+        mismatch_old = os.path.join(desktop, "数学", "单文件需要纠正.pdf")
+        mismatch_new = os.path.join(desktop, "英语", "单文件需要纠正.pdf")
+        check("单文件选择 AI 科目只纠正该文件且不改动整节课选择",
+              os.path.isfile(mismatch_new)
+              and not os.path.exists(mismatch_old)
+              and not app._ai_file_asking
+              and app._ai_lesson_choices == {}
+              and app._shortcut_subject_for_lesson({
+                  "subject": "数学", "window": "file-mismatch",
+              }) == "数学")
+
+        none_path = lesson_file("单文件选择都不是.pdf")
+        file_ai_results.append(("英语", 90))
+        app._move_file_then_validate_file(
+            none_path, os.path.getsize(none_path), "office",
+            "桌面", "", {"subject": "数学", "window": "file-none"},
+            "数学")
+        completed["on_action"]("ai_none", PromptWindow())
+        check("单文件选择都不是会保留当前归档且不影响其他文件",
+              os.path.isfile(os.path.join(desktop, "数学", "单文件选择都不是.pdf"))
+              and not app._ai_file_asking
+              and app._ai_lesson_choices == {})
+
+        clear_file_ai_state()
+        file_ai_calls[:] = []
+        file_ai_results[:] = []
+        app.cfg.update({
+            "lesson_ai_verify": True,
+            "lesson_ai_verify_each_file": True,
+            "lesson_ai_ask_threshold": 90,
+            "lesson_ai_file_ask_threshold": 60,
+            "classisland_enabled": True,
+            "classisland_auto": True,
+            "detect_mode": "all",
+        })
+        saved_first_validator = app._move_first_file_then_validate
+        app._move_first_file_then_validate = (
+            App._move_first_file_then_validate.__get__(app, App))
+        app._move_file = old_move
+        scheduled = []
+        app._spawn = lambda fn, *args, **kwargs: scheduled.append(
+            (fn, args, kwargs))
+        lesson.current = lambda *_args, **_kwargs: {
+            "subject": "数学", "segment": "class",
+            "window": "both-ai-checks", "start": "10:00", "end": "10:40",
+        }
+        first_path = lesson_file("双校验首份.pdf")
+        second_path = lesson_file("双校验次份.pdf")
+        app._handle_new_file(first_path, os.path.getsize(first_path), 0, "桌面")
+        app._handle_new_file(second_path, os.path.getsize(second_path), 0, "桌面")
+        check("同时开启时先占用当前科目校验，后续文件等待科目结果",
+              len(scheduled) == 1
+              and scheduled[0][0] == app._move_first_file_then_validate
+              and len(app._ai_lesson_deferred.get("both-ai-checks", [])) == 1,
+              repr([item[0].__name__ for item in scheduled]))
+
+        file_ai_results.extend([("数学", 91), ("英语", 88)])
+        scheduled[0][0](*scheduled[0][1], **scheduled[0][2])
+        first_archived = os.path.join(desktop, "数学", "双校验首份.pdf")
+        check("科目校验通过的同一文件不会再次进入单文件校验",
+              os.path.isfile(first_archived)
+              and not app._ai_file_checked
+              and not app._ai_file_asking
+              and len(file_ai_calls) == 1
+              and app._ai_lesson_choices.get("both-ai-checks") == "数学"
+              and len(scheduled) == 2
+              and scheduled[1][0] == app._move_file_then_validate_file)
+
+        scheduled[1][0](*scheduled[1][1], **scheduled[1][2])
+        check("后续文件按已确认的当前科目移动后逐个请求单文件校验",
+              len(file_ai_calls) == 2
+              and os.path.isfile(
+                  os.path.join(desktop, "数学", "双校验次份.pdf"))
+              and len(app._ai_file_asking) == 1
+              and completed["spec"]["title"] == "确认该文件的自动移动科目")
+        app._spawn = direct_spawn
+        completed["on_action"]("lesson_ai", PromptWindow())
+        second_archived = os.path.join(desktop, "数学", "双校验次份.pdf")
+        second_corrected = os.path.join(desktop, "英语", "双校验次份.pdf")
+        check("双校验下单独纠正次份文件不会改动已确认的课时科目",
+              os.path.isfile(first_archived)
+              and os.path.isfile(second_corrected)
+              and not os.path.exists(second_archived)
+              and app._ai_lesson_choices.get("both-ai-checks") == "数学"
+              and app._shortcut_subject_for_lesson({
+                  "subject": "数学", "window": "both-ai-checks",
+              }) == "数学")
+
+        calls_before_duplicate = len(file_ai_calls)
+        app._request_ai_file_check({
+            "path": first_path,
+            "target": first_archived,
+            "schedule_subject": "数学",
+            "target_subject": "数学",
+        })
+        check("显式再次请求也会跳过已经校验过科目的文件",
+              len(file_ai_calls) == calls_before_duplicate
+              and not app._ai_file_pending)
+
+        third_path = lesson_file("双校验第三份.pdf")
+        file_ai_results.append(("数学", 99))
+        app._move_file_then_validate_file(
+            third_path, os.path.getsize(third_path), "office",
+            "桌面", "", {"subject": "数学", "window": "both-ai-checks"},
+            "数学")
+        check("单文件纠正不会阻止后续文件继续逐份校验",
+              len(file_ai_calls) == calls_before_duplicate + 1
+              and os.path.isfile(
+                  os.path.join(desktop, "数学", "双校验第三份.pdf"))
+              and not app._ai_file_asking)
+
+        ai_suggest.AIClient = old_ai_client
+        app.cfg.update(saved_file_cfg)
+        app._move_file = saved_file_move
+        app._spawn = saved_file_spawn
+        app._move_first_file_then_validate = saved_first_validator
+        clear_file_ai_state()
+
         route_flags = []
         old_route_ai_file = app._route_ai_file_suggestion
         old_lesson_current = lesson.current

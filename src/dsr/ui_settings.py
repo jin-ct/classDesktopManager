@@ -116,6 +116,8 @@ class SettingsWindow:
             "v_ai_use_suggestions": ("ai_use_suggestions", True),
             "v_ai_auto_non_lesson": ("ai_auto_move_non_lesson", False),
             "v_lesson_ai_verify": ("lesson_ai_verify", False),
+            "v_lesson_ai_verify_each_file": (
+                "lesson_ai_verify_each_file", False),
         }
         for attr, (key, default) in values.items():
             var = getattr(self, attr, None)
@@ -123,7 +125,9 @@ class SettingsWindow:
                 var.set(self.cfg.get(key, default))
         ask_threshold, auto_threshold = config.ai_confidence_thresholds(
             self.cfg)
+        file_ask_threshold = config.ai_file_confidence_threshold(self.cfg)
         self.v_ai_ask_threshold.set(ask_threshold)
+        self.v_ai_file_ask_threshold.set(file_ask_threshold)
         self.v_ai_auto_move_threshold.set(auto_threshold)
         auto_kinds = config.auto_kinds(self.cfg)
         for kind, var in self.v_kinds.items():
@@ -357,6 +361,7 @@ class SettingsWindow:
         c_ai = self._card(wrap, "AI 功能")
         ask_threshold, auto_threshold = config.ai_confidence_thresholds(
             self.cfg)
+        file_ask_threshold = config.ai_file_confidence_threshold(self.cfg)
         self.v_ai_enabled = self._var("ai_enabled")
         self._check(c_ai, "启用 AI 功能", self.v_ai_enabled)
         self._setting_entry(c_ai, "接口 URL", "v_ai_url", "ai_url")
@@ -415,6 +420,36 @@ class SettingsWindow:
             c_ai,
             text="AI科目校验功能即每节课第一次自动移动文件后，请求AI根据文件名判断当前科目，"
                  "并弹窗询问最终科目（适用于调课的情况）",
+            bg=CARD, fg=MUTED, font=_font(8), anchor="w", justify="left",
+            wraplength=px(540)).pack(anchor="w", padx=px(14),
+                                      pady=(0, px(12)))
+        self.v_lesson_ai_verify_each_file = self._var(
+            "lesson_ai_verify_each_file")
+        self._check(
+            c_ai, "上课时对每个文件使用AI校验并单独移动",
+            self.v_lesson_ai_verify_each_file)
+        file_ask_row = tk.Frame(c_ai, bg=CARD)
+        file_ask_row.pack(
+            fill="x", padx=px(14), pady=(px(2), px(3)))
+        tk.Label(
+            file_ask_row, text="单文件 AI 把握程度超过", bg=CARD, fg=TEXT,
+            font=_font(9)).pack(side="left")
+        self.v_ai_file_ask_threshold = tk.IntVar(
+            value=file_ask_threshold)
+        tk.Spinbox(
+            file_ask_row, from_=0, to=100, width=5,
+            textvariable=self.v_ai_file_ask_threshold, justify="center",
+            font=_font(9), bg=SOFT, fg=TEXT, relief="flat",
+            highlightthickness=0).pack(side="left", padx=px(6))
+        tk.Label(
+            file_ask_row, text="% 时，全屏询问该文件的科目", bg=CARD,
+            fg=MUTED, font=_font(9)).pack(side="left")
+        tk.Label(
+            c_ai,
+            text="开启后，每个按当前课程自动移动的文件完成后都会单独请求 AI "
+                 "校验；把握程度超过上方独立阈值且判断为其他科目时，会全屏询问"
+                 "并只移动该文件，不改变课表或其他文件。同时开启“校验当前科目”"
+                 "时先校验当前科目，已经校验过科目的文件不再重复单文件校验。",
             bg=CARD, fg=MUTED, font=_font(8), anchor="w", justify="left",
             wraplength=px(540)).pack(anchor="w", padx=px(14),
                                       pady=(0, px(12)))
@@ -873,7 +908,9 @@ class SettingsWindow:
         self.v_ai_use_suggestions.set(True)
         self.v_ai_auto_non_lesson.set(False)
         self.v_lesson_ai_verify.set(False)
+        self.v_lesson_ai_verify_each_file.set(False)
         self.v_ai_ask_threshold.set(75)
+        self.v_ai_file_ask_threshold.set(75)
         self.v_ai_auto_move_threshold.set(95)
         self._refresh_ci_label()
         self._refresh_dl_label()
@@ -887,6 +924,7 @@ class SettingsWindow:
         ai_model = str(self.v_ai_model.get() or "").strip()
         try:
             ask_threshold = int(self.v_ai_ask_threshold.get())
+            file_ask_threshold = int(self.v_ai_file_ask_threshold.get())
             auto_threshold = int(self.v_ai_auto_move_threshold.get())
         except (TypeError, ValueError, tk.TclError):
             messagebox.showerror(
@@ -894,10 +932,11 @@ class SettingsWindow:
                 parent=self.win)
             return
         if (not 0 <= ask_threshold <= 100
+                or not 0 <= file_ask_threshold <= 100
                 or not 0 <= auto_threshold <= 100):
             messagebox.showerror(
                 "AI 阈值无效",
-                "两个阈值都必须在 0～100 之间。",
+                "所有 AI 把握程度阈值都必须在 0～100 之间。",
                 parent=self.win)
             return
         if self.v_ai_enabled.get():
@@ -927,6 +966,16 @@ class SettingsWindow:
                 "AI 课程校验设置不完整",
                 "使用 AI 校验当前科目需要同时开启 AI、ClassIsland 科目建议"
                 "和上课时直接归档。",
+                parent=self.win)
+            return
+        if self.v_lesson_ai_verify_each_file.get() and not (
+                self.v_ai_enabled.get()
+                and self.v_lesson.get()
+                and self.v_lesson_auto.get()):
+            messagebox.showerror(
+                "AI 单文件校验设置不完整",
+                "上课时对每个文件使用 AI 校验并单独移动需要同时开启 AI、"
+                "ClassIsland 科目建议和上课时直接归档。",
                 parent=self.win)
             return
         wants_symlink = bool(self.v_symlink.get())
@@ -1004,7 +1053,10 @@ class SettingsWindow:
         cfg["ai_auto_move_non_lesson"] = bool(
             self.v_ai_auto_non_lesson.get())
         cfg["lesson_ai_verify"] = bool(self.v_lesson_ai_verify.get())
+        cfg["lesson_ai_verify_each_file"] = bool(
+            self.v_lesson_ai_verify_each_file.get())
         cfg["lesson_ai_ask_threshold"] = ask_threshold
+        cfg["lesson_ai_file_ask_threshold"] = file_ask_threshold
         cfg["lesson_ai_auto_move_threshold"] = auto_threshold
         cfg["subjects"] = self.cfg.get("subjects", [])
         cfg["first_run"] = False

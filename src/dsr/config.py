@@ -153,7 +153,9 @@ DEFAULTS = {
     "ai_use_suggestions": True,          # 本地识别失败时才使用 AI 建议
     "ai_auto_move_non_lesson": False,    # 非上课时高把握度 AI 建议自动归档
     "lesson_ai_verify": False,
+    "lesson_ai_verify_each_file": False,  # 上课时逐文件 AI 校验并单独纠正
     "lesson_ai_ask_threshold": 75,       # 上课时大于此值时询问当前科目
+    "lesson_ai_file_ask_threshold": 75,  # 单文件校验独立把握程度阈值
     "lesson_ai_auto_move_threshold": 95,  # 非上课时大于此值时自动归档
     "force_archive": False,         # 强制归档：去掉「稍后处理」和关闭键
     "hide_dialog_close_button": False,  # 所有提醒对话框不显示右上角关闭键
@@ -291,17 +293,24 @@ def subject_exists(cfg, name):
     return os.path.isdir(subject_path(cfg, name))
 
 
+def _ai_confidence_threshold(cfg, key):
+    """Return one validated integer AI confidence threshold (0..100)."""
+    try:
+        value = int(cfg.get(key, DEFAULTS[key]))
+    except (TypeError, ValueError):
+        value = int(DEFAULTS[key])
+    return max(0, min(100, value))
+
+
 def ai_confidence_thresholds(cfg):
     """Return validated ``(ask, auto_move)`` AI confidence thresholds."""
-    def parse(key):
-        try:
-            value = int(cfg.get(key, DEFAULTS[key]))
-        except (TypeError, ValueError):
-            value = int(DEFAULTS[key])
-        return max(0, min(100, value))
+    return (_ai_confidence_threshold(cfg, "lesson_ai_ask_threshold"),
+            _ai_confidence_threshold(cfg, "lesson_ai_auto_move_threshold"))
 
-    return (parse("lesson_ai_ask_threshold"),
-            parse("lesson_ai_auto_move_threshold"))
+
+def ai_file_confidence_threshold(cfg):
+    """Return the independent threshold for per-file lesson validation."""
+    return _ai_confidence_threshold(cfg, "lesson_ai_file_ask_threshold")
 
 
 # --------------------------------------------------------------- 文件分类
