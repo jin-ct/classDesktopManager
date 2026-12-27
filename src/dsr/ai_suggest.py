@@ -13,7 +13,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 
 class AIClient:
-    def __init__(self, url, model, api_key="", timeout=25, opener=None):
+    def __init__(self, url, model, api_key="", timeout=60, opener=None):
         self.url = str(url or "").strip()
         self.model = str(model or "").strip()
         self.api_key = str(api_key or "").strip()
@@ -48,35 +48,57 @@ class AIClient:
                     {"role": "user", "content": prompt},
                 ],
             }
-        request_data = json.dumps(
-            payload, ensure_ascii=False).encode("utf-8")
         candidates = self._endpoint_candidates()
         raw = None
         for index, url in enumerate(candidates):
-            request = urllib.request.Request(
-                url,
-                data=request_data,
-                headers=self._headers(),
-                method="POST",
-            )
-            try:
-                with self._opener(request, timeout=self.timeout) as response:
-                    raw = response.read(2 * 1024 * 1024)
+            endpoint_payloads = [payload]
+            while endpoint_payloads:
+                current_payload = endpoint_payloads.pop(0)
+                request_data = json.dumps(
+                    current_payload, ensure_ascii=False).encode("utf-8")
+                request = urllib.request.Request(
+                    url,
+                    data=request_data,
+                    headers=self._headers(),
+                    method="POST",
+                )
+                try:
+                    with self._opener(
+                            request, timeout=self.timeout) as response:
+                        raw = response.read(2 * 1024 * 1024)
+                    break
+                except urllib.error.HTTPError as exc:
+                    status = int(exc.code or 0)
+                    detail = _http_error_detail(exc)
+                    if ("temperature" in current_payload
+                            and status in (400, 422)
+                            and _temperature_rejected(detail)):
+                        # GPT-5 / o-series and several compatible reasoning
+                        # services reject an explicit temperature. Omit only
+                        # that optional field and retry the same endpoint.
+                        without_temperature = dict(current_payload)
+                        without_temperature.pop("temperature", None)
+                        endpoint_payloads.append(without_temperature)
+                        continue
+                    if (index + 1 < len(candidates)
+                            and _missing_endpoint(status, detail)):
+                        break
+                    raise RuntimeError(
+                        "AI 请求失败：HTTP %d；实际请求：%s%s"
+                        % (status, _safe_url(url), detail)) from exc
+            if raw is not None:
                 break
-            except urllib.error.HTTPError as exc:
-                status = int(exc.code or 0)
-                if status in (404, 405) and index + 1 < len(candidates):
-                    continue
-                detail = _http_error_detail(exc)
-                raise RuntimeError(
-                    "AI 请求失败：HTTP %d；实际请求：%s%s"
-                    % (status, _safe_url(url), detail)) from exc
         if raw is None:
             raise RuntimeError("AI 请求失败：没有可用的接口地址")
-        data = json.loads(raw.decode("utf-8"))
+        try:
+            # json.loads accepts bytes and correctly detects UTF-8/16/32
+            # BOMs, which several local OpenAI-compatible servers emit.
+            data = json.loads(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("AI 返回内容不是有效的 JSON 响应") from exc
         result = _extract_result(data)
-        subject = str(result.get("subject") or "").strip()
-        if subject not in names:
+        subject = _canonical_subject(result.get("subject"), names)
+        if subject is None:
             return None
         return {
             "subject": subject,
@@ -86,8 +108,12 @@ class AIClient:
     def _endpoint_candidates(self):
         """Accept a service base URL or an explicit compatible endpoint."""
         parts = urlsplit(self.url)
-        if (parts.hostname or "").lower() == "api-docs.deepseek.com":
+        host = (parts.hostname or "").lower()
+        lower_path = parts.path.lower()
+        if host in ("api-docs.deepseek.com", "chat.deepseek.com"):
             return ["https://api.deepseek.com/chat/completions"]
+        if host == "platform.openai.com" and "/docs" in lower_path:
+            return ["https://api.openai.com/v1/chat/completions"]
         path = parts.path.rstrip("/")
         lower = path.lower()
         if (lower.endswith("/chat/completions")
@@ -108,7 +134,17 @@ class AIClient:
                 with_path("/chat/completions"),
                 with_path("/v1/chat/completions"),
             ]
-        return [root.rstrip("/") + "/chat/completions"]
+        primary = root.rstrip("/") + "/chat/completions"
+        candidates = [primary]
+        # A pasted URL may include a docs/console path or an unexpected API
+        # prefix. Only after the primary path reports "not found" do we try
+        # the two standard locations at the service origin.
+        for suffix in ("/chat/completions", "/v1/chat/completions"):
+            fallback = urlunsplit((
+                parts.scheme, parts.netloc, suffix, parts.query, ""))
+            if fallback != primary and fallback not in candidates:
+                candidates.append(fallback)
+        return candidates
 
     def _headers(self):
         headers = {
@@ -122,6 +158,9 @@ class AIClient:
 
 
 def _extract_result(data):
+    if isinstance(data, str):
+        parsed = _parse_json_text(data)
+        return _extract_result(parsed)
     if isinstance(data, dict):
         if "subject" in data and "confidence" in data:
             return data
@@ -130,22 +169,40 @@ def _extract_result(data):
             choice = data["choices"][0] or {}
             message = choice.get("message") or {}
             text = message.get("content")
+            if text is None:
+                text = choice.get("text")
             if isinstance(text, list):
                 text = "".join(
-                    str(part.get("text") or "") if isinstance(part, dict)
+                    _response_part_text(part) if isinstance(part, dict)
                     else str(part) for part in text)
+            elif isinstance(text, dict):
+                if "subject" in text and "confidence" in text:
+                    return text
+                text = _response_part_text(text)
         if not isinstance(text, str) and data.get("output"):
             pieces = []
             for item in data.get("output") or []:
-                for part in item.get("content") or []:
+                if not isinstance(item, dict):
+                    continue
+                content = item.get("content") or []
+                if isinstance(content, str):
+                    pieces.append(content)
+                for part in content:
                     if isinstance(part, dict):
-                        pieces.append(str(part.get("text") or ""))
+                        pieces.append(_response_part_text(part))
             text = "".join(pieces)
         if isinstance(text, str):
             parsed = _parse_json_text(text)
             if isinstance(parsed, dict):
                 return parsed
     raise ValueError("AI 返回内容不是可识别的 JSON")
+
+
+def _response_part_text(part):
+    value = part.get("text", "")
+    if isinstance(value, dict):
+        value = value.get("value", "")
+    return str(value or "")
 
 
 def _parse_json_text(text):
@@ -163,11 +220,59 @@ def _parse_json_text(text):
 
 
 def _confidence(value):
+    if isinstance(value, bool):
+        return 0.0
     try:
-        number = float(str(value).strip().rstrip("%"))
+        text = str(value).strip()
+        has_percent_sign = text.endswith(("%", "％"))
+        raw = text.rstrip("%％").strip()
+        number = float(raw)
     except (TypeError, ValueError):
         return 0.0
+    decimal_fraction = (
+        not has_percent_sign and "." in raw and 0.0 < number <= 1.0)
+    if decimal_fraction:
+        # Some models answer 0.86 instead of 86 despite the prompt asking for
+        # an integer percentage. Treat that normalized fraction as 86%.
+        number *= 100.0
     return max(0.0, min(100.0, number))
+
+
+def _canonical_subject(value, names):
+    mapping = {str(name).strip().casefold(): str(name).strip()
+               for name in names if str(name).strip()}
+    text = str(value or "").strip()
+    candidates = [text]
+    cleaned = text.strip(" \t\r\n\"'`“”‘’。．.，,；;：:")
+    if cleaned != text:
+        candidates.append(cleaned)
+    for candidate in candidates:
+        matched = mapping.get(candidate.casefold())
+        if matched is not None:
+            return matched
+    return None
+
+
+def _temperature_rejected(detail):
+    text = str(detail or "").casefold()
+    return "temperature" in text and any(
+        word in text for word in (
+            "unsupported", "not supported", "invalid", "unknown",
+            "does not support", "不支持", "无效",
+        ))
+
+
+def _missing_endpoint(status, detail):
+    if status in (404, 405):
+        return True
+    if status not in (400, 422):
+        return False
+    text = str(detail or "").casefold()
+    return any(marker in text for marker in (
+        "not found", "invalid url", "invalid path", "no route",
+        "unknown endpoint", "unknown path", "unrecognized request url",
+        "unsupported path", "no handler", "找不到", "路径不存在",
+    ))
 
 
 def _safe_url(url):

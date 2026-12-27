@@ -41,6 +41,11 @@ class Response:
         return json.dumps(self.value, ensure_ascii=False).encode("utf-8")
 
 
+class RawResponse(Response):
+    def read(self, _limit=-1):
+        return self.value
+
+
 def main():
     check("AI 配置默认关闭",
           config.DEFAULTS["ai_enabled"] is False
@@ -89,6 +94,8 @@ def main():
           payload["model"] == "test-model"
           and captured["request"].get_header("Authorization")
           == "Bearer secret")
+    check("AI 请求为推理模型留出足够响应时间",
+          captured["timeout"] >= 60, repr(captured["timeout"]))
     check("完整端点不会被重复拼接",
           captured["request"].full_url
           == "https://example.test/v1/chat/completions")
@@ -174,6 +181,64 @@ def main():
               "https://example.test/v1/chat/completions",
           ], repr(fallback_calls))
 
+    temperature_calls = []
+
+    def temperature_opener(request, timeout):
+        payload = json.loads(request.data.decode("utf-8"))
+        temperature_calls.append(dict(payload))
+        if "temperature" in payload:
+            raise HTTPError(
+                request.full_url, 400, "Bad Request", {},
+                BytesIO(
+                    b'{"error":{"message":'
+                    b'"Unsupported value: temperature does not support 0"}}'))
+        return Response({
+            "choices": [{"message": {
+                "content": '{"subject":"数学","confidence":91}'
+            }}]
+        })
+
+    result = AIClient(
+        "https://reasoning.test/v1/chat/completions", "reasoning-model",
+        opener=temperature_opener).suggest(
+            "练习.pdf", "C:\\练习.pdf", ["数学", "英语"])
+    check("服务拒绝 temperature 时自动去掉可选字段重试",
+          result == {"subject": "数学", "confidence": 91.0}
+          and len(temperature_calls) == 2
+          and "temperature" in temperature_calls[0]
+          and "temperature" not in temperature_calls[1],
+          repr(temperature_calls))
+
+    gateway_calls = []
+
+    def gateway_opener(request, timeout):
+        gateway_calls.append(request.full_url)
+        if request.full_url.endswith("/docs/chat/completions"):
+            raise HTTPError(
+                request.full_url, 400, "Bad Request", {},
+                BytesIO(b'{"error":"Invalid URL"}'))
+        if request.full_url.endswith("gateway.test/chat/completions"):
+            raise HTTPError(
+                request.full_url, 404, "Not Found", {},
+                BytesIO(b'{"error":"not found"}'))
+        return Response({
+            "choices": [{"message": {
+                "content": '{"subject":"英语","confidence":87}'
+            }}]
+        })
+
+    result = AIClient(
+        "https://gateway.test/docs", "gateway-model",
+        opener=gateway_opener).suggest(
+            "lesson.pdf", "C:\\lesson.pdf", ["数学", "英语"])
+    check("兼容网关用 400 Invalid URL 表示路径错误时仍回退 /v1",
+          result == {"subject": "英语", "confidence": 87.0}
+          and gateway_calls == [
+              "https://gateway.test/docs/chat/completions",
+              "https://gateway.test/chat/completions",
+              "https://gateway.test/v1/chat/completions",
+          ], repr(gateway_calls))
+
     def failing_opener(request, timeout):
         raise HTTPError(
             request.full_url, 404, "Not Found", {},
@@ -205,6 +270,19 @@ def main():
     check("兼容 Responses API",
           result == {"subject": "英语", "confidence": 71.0}
           and "input" in captured["responses"])
+
+    encoded_payload = json.dumps({
+        "output": [{
+            "content": '{"subject":"数学。","confidence":"0.86"}'
+        }]
+    }, ensure_ascii=False).encode("utf-8")
+    robust = AIClient(
+        "https://example.test/v1/responses", "test-model",
+        opener=lambda request, timeout: RawResponse(
+            b"\xef\xbb\xbf" + encoded_payload))
+    result = robust.suggest("x.pdf", "C:\\x.pdf", ["数学", "英语"])
+    check("兼容 BOM、字符串形式 Responses 内容、末尾句号和小数置信度",
+          result == {"subject": "数学", "confidence": 86.0}, repr(result))
 
     def invalid_opener(_request, timeout):
         return Response({"output_text":

@@ -50,6 +50,7 @@ class LessonShortcutManager:
         self.use_symlinks = bool(use_symlinks)
         self._lock = threading.RLock()
         self._created = []
+        self.last_refresh_incomplete = False
 
     def clear_stale(self):
         """Remove shortcuts left by a previous process."""
@@ -69,25 +70,24 @@ class LessonShortcutManager:
 
     def refresh(self, subject, limit=5, sort_by_modified=False,
                 preserve_extra=False):
-        """Replace the current lesson's shortcuts with the newest N files."""
+        """Make the on-disk shortcuts match the newest N files.
+
+        Unchanged links are kept in place. New links are created before stale
+        ones are removed, so a refresh caused by an archive/move cannot leave
+        a visible gap (or erase a just-added automatic link) if another worker
+        observes the same lesson at the same time.
+        """
         with self._lock:
-            kept_extra = []
-            if preserve_extra:
-                kept_extra = [
-                    item for item in self._created if item.get("extra")]
-                baseline = [
-                    item for item in self._created if not item.get("extra")]
-                had_links = bool(baseline)
-                self._clear_locked(baseline)
-                self._created = kept_extra
-            else:
-                had_links = bool(self._created)
-                self._clear_locked()
-            folder = self._subject_directory(subject)
+            self.last_refresh_incomplete = False
+            previous = list(self._created)
+            folder = self._subject_directory(subject) if subject else ""
+            kept_extra = [
+                item for item in previous
+                if (preserve_extra and item.get("extra")
+                    and self._extra_still_valid(item, folder))
+            ] if preserve_extra else []
             if not subject or not os.path.isdir(folder):
-                if had_links:
-                    winapi.refresh_desktop()
-                return []
+                return self._drop_to_extras_locked(previous, kept_extra)
             files = []
             extra_targets = {
                 os.path.normcase(os.path.abspath(item.get("target") or ""))
@@ -110,8 +110,9 @@ class LessonShortcutManager:
                         continue
                     files.append((mtime, name, full))
             except OSError as exc:
+                self.last_refresh_incomplete = True
                 self._log("读取课时快捷方式目录失败：%r" % (exc,))
-                return []
+                return previous
 
             files.sort(key=lambda item: (-item[0], item[1].lower()))
             selected = files[:clamp_count(limit)]
@@ -119,41 +120,101 @@ class LessonShortcutManager:
                 # Oldest first and newest last, matching the original files'
                 # ascending modification-date order.
                 selected = list(reversed(selected))
+
+            link_type = "symlink" if self.use_symlinks else "shortcut"
+            reusable = {}
+            for item in previous:
+                if item.get("link_type") != link_type:
+                    continue
+                link = str(item.get("link") or "")
+                target = str(item.get("target") or "")
+                if (target and os.path.lexists(link)
+                        and self._owned_link(link, link_type)):
+                    reusable.setdefault(
+                        os.path.normcase(os.path.abspath(target)), item)
+
             items = []
             reserved = set()
             for mtime, name, target in selected:
-                link = self._link_path(subject, name, reserved)
+                target_key = os.path.normcase(os.path.abspath(target))
+                old = reusable.pop(target_key, None)
+                if old is not None:
+                    link = old["link"]
+                else:
+                    link = self._link_path(subject, name, reserved)
                 reserved.add(os.path.normcase(link))
-                items.append({
+                item = dict(old or {})
+                item.update({
                     "link": link,
                     "target": target,
                     "workdir": folder,
                     "mtime_ns": mtime,
-                    "link_type": "symlink" if self.use_symlinks
-                    else "shortcut",
+                    "link_type": link_type,
+                    "subject": subject,
                 })
-            if not items:
-                if had_links:
-                    winapi.refresh_desktop()
-                return list(self._created)
-            try:
-                if self.use_symlinks:
-                    self._create_symlinks(items)
-                else:
-                    self._runner(items)
-            except Exception as exc:  # noqa: BLE001
-                self._log("创建课时快捷方式失败：%r" % (exc,))
-                self._created = [
-                    item for item in items
-                    if os.path.isfile(item["link"])
-                ] + kept_extra
+                item.pop("extra", None)
+                items.append(item)
+
+            missing = [item for item in items
+                       if not os.path.lexists(item["link"])]
+            creation_failed = False
+            if missing:
+                try:
+                    if self.use_symlinks:
+                        self._create_symlinks(missing)
+                    else:
+                        self._runner(missing)
+                except Exception as exc:  # noqa: BLE001
+                    creation_failed = True
+                    self._log("创建课时快捷方式失败：%r" % (exc,))
+
+            present = [item for item in items
+                       if os.path.lexists(item["link"])]
+            if creation_failed or len(present) != len(items):
+                # Keep every still-valid old link as a safety net. The next
+                # refresh will reconcile it; removing links here would make a
+                # transient COM/PowerShell failure look like disappeared
+                # shortcuts.
+                merged = list(present)
+                seen = {self._link_key(item["link"]) for item in merged}
+                for item in previous:
+                    key = self._link_key(item.get("link"))
+                    if (key not in seen
+                            and self._owned_link(
+                                item.get("link"), item.get("link_type"))
+                            and os.path.lexists(item.get("link") or "")):
+                        merged.append(item)
+                        seen.add(key)
+                self._created = merged
+                self.last_refresh_incomplete = True
                 self._save_manifest()
                 winapi.refresh_desktop()
                 return list(self._created)
 
-            self._created = [
-                item for item in items if os.path.isfile(item["link"])
-            ] + kept_extra
+            desired_keys = {self._link_key(item["link"]) for item in items}
+            extra_keys = {
+                self._link_key(item.get("link")) for item in kept_extra
+            }
+            stale = [
+                item for item in previous
+                if (self._link_key(item.get("link")) not in desired_keys
+                    and self._link_key(item.get("link")) not in extra_keys
+                    and self._owned_link(
+                        item.get("link"), item.get("link_type")))
+            ]
+            self._remove_links(stale)
+            next_created = present + [
+                item for item in kept_extra
+                if self._link_key(item["link"]) not in desired_keys
+            ]
+            changed = (
+                self._items_signature(previous)
+                != self._items_signature(next_created)
+                or bool(missing)
+            )
+            self._created = next_created
+            if not changed:
+                return list(self._created)
             if sort_by_modified:
                 self._match_shortcut_times()
             self._save_manifest()
@@ -162,6 +223,55 @@ class LessonShortcutManager:
                 if not desktopview.sort_desktop_by_modified(ascending=True):
                     self._log("无法通过 Shell 视图设置桌面修改日期排序")
             return list(self._created)
+
+    @staticmethod
+    def _link_key(link):
+        return os.path.normcase(os.path.abspath(str(link or "")))
+
+    @staticmethod
+    def _items_signature(items):
+        return [
+            (
+                LessonShortcutManager._link_key(item.get("link")),
+                LessonShortcutManager._link_key(item.get("target")),
+                bool(item.get("extra")),
+                str(item.get("subject") or ""),
+                int(item.get("mtime_ns") or 0),
+            )
+            for item in items
+        ]
+
+    def _extra_still_valid(self, item, folder):
+        target = str(item.get("target") or "")
+        if not folder or not target or not os.path.isfile(target):
+            return False
+        return (os.path.normcase(os.path.dirname(os.path.abspath(target)))
+                == os.path.normcase(os.path.abspath(folder)))
+
+    def _drop_to_extras_locked(self, previous, kept_extra):
+        keep_keys = {self._link_key(item.get("link")) for item in kept_extra}
+        stale = [
+            item for item in previous
+            if self._link_key(item.get("link")) not in keep_keys
+        ]
+        changed = bool(stale)
+        self._remove_links(stale)
+        self._created = list(kept_extra)
+        if changed:
+            self._save_manifest()
+            winapi.refresh_desktop()
+        return list(self._created)
+
+    def _remove_links(self, items):
+        for item in items:
+            link = str(item.get("link") or "")
+            if not self._owned_link(link, item.get("link_type")):
+                continue
+            try:
+                if os.path.lexists(link):
+                    os.remove(link)
+            except OSError as exc:
+                self._log("删除课时快捷方式失败：%s（%r）" % (link, exc))
 
     def _subject_directory(self, subject):
         if self._path_resolver is not None:
@@ -235,6 +345,7 @@ class LessonShortcutManager:
                 "workdir": folder,
                 "mtime_ns": mtime,
                 "link_type": "symlink" if self.use_symlinks else "shortcut",
+                "subject": str(subject or ""),
                 "extra": True,
             }
             try:

@@ -75,11 +75,15 @@ def effective(data, source=None, now=None, grace_minutes=5):
     last_subject = str(data.get("lastSubject") or "").strip()
     start = str(data.get("start") or "").strip()
     end = str(data.get("end") or "").strip()
-    now_seconds = _local_seconds(now)
+    next_end = str(data.get("nextEnd") or "").strip()
+    now_value = time.time() if now is None else float(now)
+    now_dt = datetime.fromtimestamp(now_value)
+    now_seconds = now_dt.hour * 3600 + now_dt.minute * 60 + now_dt.second
+    date_key = now_dt.strftime("%Y-%m-%d")
     effective_subject = None
     segment = ""
 
-    if data.get("onClass"):
+    if data.get("onClass") and subject:
         effective_subject = subject
         segment = "class"
     else:
@@ -95,13 +99,24 @@ def effective(data, source=None, now=None, grace_minutes=5):
             segment = "pre_class"
 
     if not effective_subject and state_key in ("onclass", "prepareonclass"):
-        # At the start of a school day ClassIsland can already select the
-        # upcoming class item while its timer is not running yet. The
-        # dedicated PrepareOnClass state is used for this case.
         start_s = _clock_seconds(start)
+        end_s = _clock_seconds(end)
         grace = _grace_seconds(grace_minutes)
-        if (start_s is not None and now_seconds < start_s
+        if (state_key == "onclass" and subject
+                and _within_period(now_seconds, start_s, end_s)):
+            # The helper's onClass flag additionally requires the timer to be
+            # running. There is a short gap after entering OnClass and before
+            # the timer starts (and another one while it is paused). The
+            # timetable item itself is still authoritative during its
+            # scheduled interval, otherwise shortcuts are cleared on entry
+            # and created again a moment later.
+            effective_subject = subject
+            segment = "class"
+        elif (start_s is not None and now_seconds < start_s
                 and start_s - now_seconds <= grace):
+            # PrepareOnClass can already select the upcoming item, and the
+            # legacy plugin also reports OnClass briefly before its timer
+            # starts.
             effective_subject = subject
             segment = "pre_class"
     elif not effective_subject and "break" in state_key:
@@ -133,16 +148,22 @@ def effective(data, source=None, now=None, grace_minutes=5):
         period_start = str(data.get("lastStart") or start)
         period_end = str(data.get("lastEnd") or "")
     elif segment in ("pre_class", "after_school"):
-        period_start = next_start if segment == "pre_class" else str(
-            data.get("lastStart") or "")
-        period_end = end if segment == "pre_class" else str(
-            data.get("lastEnd") or "")
+        if segment == "pre_class":
+            # During a break / an ordinary timetable item the upcoming
+            # lesson's own start and end live in nextStart / nextEnd. Using
+            # the current item's end made the preparation window a different
+            # lesson identity from the class that followed it.
+            period_start = next_start or start
+            period_end = next_end or end
+        else:
+            period_start = str(data.get("lastStart") or "")
+            period_end = str(data.get("lastEnd") or "")
     return {
         "subject": effective_subject,
         "state": state,
         "next": next_subject,
         "nextStart": next_start,
-        "nextEnd": str(data.get("nextEnd") or "").strip(),
+        "nextEnd": next_end,
         "start": period_start,
         "end": period_end,
         "timeType": data.get("timeType"),
@@ -150,9 +171,17 @@ def effective(data, source=None, now=None, grace_minutes=5):
         "source": source,
         "segment": segment,
         "last": last_subject,
-        "window": _window_key(effective_subject, segment, period_start,
-                              period_end),
+        "window": _window_key(date_key, period_start, period_end),
     }
+
+
+def _within_period(now_seconds, start_seconds, end_seconds):
+    """Return True when ``now`` is inside a possibly overnight item."""
+    if start_seconds is None or end_seconds is None:
+        return False
+    if start_seconds <= end_seconds:
+        return start_seconds <= now_seconds <= end_seconds
+    return now_seconds >= start_seconds or now_seconds <= end_seconds
 
 
 def _local_seconds(now=None):
@@ -197,8 +226,16 @@ def _configured_grace(cfg):
         return 5
 
 
-def _window_key(subject, segment, start, end):
-    return "%s|%s|%s|%s" % (subject or "", segment or "", start or "", end or "")
+def _window_key(date_key, start, end):
+    """Identify one timetable slot across its pre-class/class/post windows.
+
+    Segment and subject are deliberately excluded. ClassIsland can switch
+    between PrepareOnClass, a break and OnClass for the same timetable slot,
+    and an AI decision must survive those presentation-state changes. The
+    local date is included so yesterday's same timetable period is not
+    mistaken for today's already validated lesson.
+    """
+    return "%s|%s|%s" % (date_key or "", start or "", end or "")
 
 
 def describe(max_age=DEFAULT_MAX_AGE, cfg=None, ipc=None):

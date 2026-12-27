@@ -202,7 +202,24 @@ def main():
           got and got["subject"] == "数学" and got["segment"] == "class",
           repr(got))
     got = lesson.effective(dict(base, onClass=False), now=at(10, 20))
-    check("计时停止后不会继续使用旧课程", got is None, repr(got))
+    check("OnClass 计时暂停或刚切入时仍保持当前课程",
+          got and got["subject"] == "数学" and got["segment"] == "class",
+          repr(got))
+    got = lesson.effective(
+        dict(base, onClass=False), now=at(10, 41), grace_minutes=5)
+    check("离开课表时段后不会继续沿用旧课程", got is None, repr(got))
+    before_bell = lesson.effective(
+        dict(base, state="PrepareOnClass", onClass=False),
+        now=at(9, 58), grace_minutes=5)
+    just_started = lesson.effective(
+        dict(base, onClass=False), now=at(10, 0, 2), grace_minutes=5)
+    check("课前预备到正式上课保持同一科目与课程身份",
+          before_bell and just_started
+          and before_bell["subject"] == just_started["subject"] == "数学"
+          and before_bell["segment"] == "pre_class"
+          and just_started["segment"] == "class"
+          and before_bell["window"] == just_started["window"],
+          repr((before_bell, just_started)))
     first_class = dict(base, state="PrepareOnClass", onClass=False,
                        start="13:00:00", end="13:40:00")
     afternoon_got = lesson.effective(
@@ -225,7 +242,8 @@ def main():
     check("无专门课前状态时仍按下一节计划时间进入窗口",
           got and got["subject"] == "语文"
           and got["segment"] == "pre_class"
-          and got["start"] == "08:00:00", repr(got))
+          and got["start"] == "08:00:00"
+          and got["end"] == "08:40:00", repr(got))
     got = lesson.effective(
         no_prepare_state, now=at(7, 54, 59), grace_minutes=5)
     check("下一节计划窗口之外不提前归类", got is None, repr(got))
@@ -313,6 +331,12 @@ def main():
         desktopview.sort_desktop_by_modified = lambda ascending=True: (
             desktop_sorts.append(ascending) or True)
         links = manager.refresh("数学", 2)
+        made_before_repeat = len(made)
+        manager.refresh("数学", 2)
+        check("重复刷新复用未变化的快捷方式而不先删后建",
+              len(made) == made_before_repeat
+              and all(os.path.isfile(item["link"]) for item in links),
+              repr(made))
         names = [os.path.basename(item["link"]) for item in links]
         check("快捷方式按修改日期倒序取前 N 个",
               names == ["new.pdf.lnk", "middle.pdf.lnk"],
@@ -327,6 +351,12 @@ def main():
               len(json.load(open(manifest, encoding="utf-8"))) == 2)
         check("快捷方式变更后通过 Shell API 刷新桌面",
               desktop_refreshes == [True], repr(desktop_refreshes))
+        os.remove(links[0]["link"])
+        before_repair = len(made)
+        manager.refresh("数学", 2)
+        check("外部原因丢失的快捷方式会在对账时补回",
+              os.path.isfile(links[0]["link"])
+              and len(made) == before_repair + 1)
         baseline_link = links[0]["link"]
         auto_target = os.path.join(subject_dir, "auto-new.pdf")
         with open(auto_target, "wb") as handle:
@@ -436,6 +466,40 @@ def main():
         winapi.refresh_desktop = old_refresh_desktop
         desktopview.sort_desktop_by_modified = old_sort_desktop
         check("桌面刷新使用 Windows Shell API", winapi.refresh_desktop())
+
+        physics_dir = os.path.join(desktop, "物理")
+        os.makedirs(physics_dir)
+        for name in ("一.pdf", "二.pdf"):
+            with open(os.path.join(physics_dir, name), "wb") as handle:
+                handle.write(name.encode("utf-8"))
+        failing_manager = LessonShortcutManager(
+            desktop, manifest_path=os.path.join(temp, "failing.json"),
+            runner=fake_linker)
+        old_links = failing_manager.refresh("物理", 2)
+        with open(os.path.join(physics_dir, "三.pdf"), "wb") as handle:
+            handle.write(b"third")
+        os.utime(os.path.join(physics_dir, "三.pdf"),
+                 (2000000000, 2000000000))
+
+        def fail_to_create(_items):
+            raise OSError("transient COM failure")
+
+        failing_manager._runner = fail_to_create
+        after_failure = failing_manager.refresh("物理", 1)
+        check("创建新快捷方式临时失败时不清掉原有可用链接",
+              all(os.path.isfile(item["link"]) for item in old_links)
+              and len(after_failure) >= 2
+              and failing_manager.last_refresh_incomplete is True,
+              repr(after_failure))
+        failing_manager._runner = fake_linker
+        repaired = failing_manager.refresh("物理", 1)
+        check("临时失败后的下一次对账会补建新链接并清理旧链接",
+              len(repaired) == 1
+              and os.path.basename(repaired[0]["link"]) == "三.pdf.lnk"
+              and os.path.isfile(repaired[0]["link"])
+              and failing_manager.last_refresh_incomplete is False,
+              repr(repaired))
+        failing_manager.clear()
 
         for name in ("测试.pdf",):
             path = os.path.join(desktop, name)
@@ -577,6 +641,27 @@ def main():
               and bool(attrs & winapi.FILE_ATTRIBUTE_HIDDEN)
               and os.path.isfile(os.path.join(
                   desktop, "数学", "隐藏等待.pdf")))
+        class_target = os.path.join(desktop, "数学", "上课新增.pdf")
+        with open(class_target, "wb") as handle:
+            handle.write(b"class link")
+        lesson.current = lambda **_kwargs: {
+            "subject": "数学", "segment": "class"}
+        refreshes_before = sum(
+            isinstance(entry[1], int) for entry in extra_adds)
+        prepared = app._prepare_link_after_copy({
+            "subject": "数学", "target": class_target, "auto": True})
+        sync_changed = app._sync_lesson_shortcuts_once()
+        refreshes_after = sum(
+            isinstance(entry[1], int) for entry in extra_adds)
+        check("归档后轮询线程接管同一课程状态且不重建已生成链接",
+              prepared and sync_changed is False
+              and refreshes_after == refreshes_before
+              and any(isinstance(entry[1], str)
+                      and os.path.basename(entry[1]) == "上课新增.pdf"
+                      for entry in extra_adds),
+              repr(extra_adds))
+        lesson.current = lambda **_kwargs: {
+            "subject": "数学", "segment": "pre_class"}
         hidden_record = next(
             record for record in app._pending_unlock
             if os.path.normcase(record["src"])

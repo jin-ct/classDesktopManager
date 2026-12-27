@@ -117,6 +117,8 @@ class App:
         self._lesson_shortcut_refresh = threading.Event()
         self._lesson_shortcut_thread = None
         self._lesson_shortcut_subject = None
+        self._lesson_shortcut_initialized = False
+        self._lesson_shortcut_audit_tick = 0
         self._lesson_shortcut_lock = threading.RLock()
         self._lesson_first_lock = threading.RLock()
         self._ai_lesson_lock = threading.RLock()
@@ -322,47 +324,84 @@ class App:
         thread.start()
 
     def _lesson_shortcut_loop(self):
-        last_subject = None
         while not self._lesson_shortcut_stop.wait(1.0):
             try:
-                enabled = (not bool(self.cfg.get("paused"))
-                           and bool(self.cfg.get("classisland_enabled"))
-                           and bool(self.cfg.get("lesson_shortcuts"))
-                           and (not self.lesson_shortcuts.use_symlinks
-                                or winapi.is_admin()))
-                if not enabled:
-                    if last_subject is not None:
-                        self.lesson_shortcuts.clear()
-                        self._lesson_shortcut_subject = None
-                        last_subject = None
-                    continue
-                info = lesson.current(cfg=self.cfg, ipc=self.lesson_ipc)
-                subject = self._shortcut_subject_for_lesson(info)
-                force_refresh = self._lesson_shortcut_refresh.is_set()
-                self._lesson_shortcut_refresh.clear()
-                subject_changed = subject != (last_subject or "")
-                if not subject_changed and not force_refresh:
-                    continue
-                with self._lesson_shortcut_lock:
-                    self._lesson_shortcut_subject = subject or None
-                    last_subject = subject
-                    if subject:
-                        links = self.lesson_shortcuts.refresh(
-                            subject,
-                            self.cfg.get("lesson_shortcut_count", 5),
-                            bool(self.cfg.get("lesson_sort_shortcuts")),
-                            preserve_extra=bool(
-                                not subject_changed
-                                and self.cfg.get(
-                                    "lesson_auto_extra_shortcuts")))
-                        _log("课时快捷方式：%s，共 %d 个"
-                             % (subject, len(links)))
-                        if subject_changed:
-                            self._show_desktop_reset(subject)
-                    else:
-                        self.lesson_shortcuts.clear()
+                self._sync_lesson_shortcuts_once()
             except Exception:
                 _log("刷新课时快捷方式失败：\n%s" % traceback.format_exc())
+
+    def _shortcuts_enabled(self):
+        return bool(
+            not bool(self.cfg.get("paused"))
+            and self.cfg.get("classisland_enabled")
+            and self.cfg.get("lesson_shortcuts")
+            and (not self.lesson_shortcuts.use_symlinks
+                 or winapi.is_admin()))
+
+    def _sync_lesson_shortcuts_once(self):
+        """Synchronize shortcuts using the state owned by every worker.
+
+        The previous implementation kept ``last_subject`` only in this
+        polling thread. A move could create/fill a link just before the first
+        poll, and that poll would still believe the lesson was new and rebuild
+        the set from scratch (dropping automatic extra links). Keeping the
+        observed subject under the shared lesson-shortcut lock makes archive
+        and polling updates one serialized, coherent state machine.
+        """
+        if not self._shortcuts_enabled():
+            with self._lesson_shortcut_lock:
+                if (self._lesson_shortcut_initialized
+                        or self._lesson_shortcut_subject):
+                    self.lesson_shortcuts.clear()
+                    self._lesson_shortcut_subject = None
+                    self._lesson_shortcut_initialized = False
+                    self._lesson_shortcut_audit_tick = 0
+            return False
+
+        info = lesson.current(cfg=self.cfg, ipc=self.lesson_ipc)
+        subject = self._shortcut_subject_for_lesson(info)
+        subject_changed = False
+        with self._lesson_shortcut_lock:
+            previous = self._lesson_shortcut_subject or ""
+            subject_changed = (
+                not self._lesson_shortcut_initialized
+                or (subject or "") != previous
+            )
+            force_refresh = self._lesson_shortcut_refresh.is_set()
+            self._lesson_shortcut_refresh.clear()
+            if not subject_changed and not force_refresh:
+                # The once-a-second loop is cheap, but reconciling every tick
+                # is unnecessary. A five-second audit still notices a link
+                # removed by Explorer, a file renamed/moved inside the folder,
+                # or a transient creation failure without relying only on a
+                # timetable transition.
+                audit_tick = getattr(
+                    self, "_lesson_shortcut_audit_tick", 0) + 1
+                self._lesson_shortcut_audit_tick = audit_tick
+                if audit_tick < 5:
+                    return False
+            self._lesson_shortcut_audit_tick = 0
+            self._lesson_shortcut_subject = subject or None
+            self._lesson_shortcut_initialized = True
+            if subject:
+                links = self.lesson_shortcuts.refresh(
+                    subject,
+                    self.cfg.get("lesson_shortcut_count", 5),
+                    bool(self.cfg.get("lesson_sort_shortcuts")),
+                    preserve_extra=bool(
+                        not subject_changed
+                        and self.cfg.get("lesson_auto_extra_shortcuts")))
+                _log("课时快捷方式：%s，共 %d 个"
+                     % (subject, len(links)))
+                if getattr(
+                        self.lesson_shortcuts,
+                        "last_refresh_incomplete", False):
+                    self._lesson_shortcut_refresh.set()
+            else:
+                self.lesson_shortcuts.clear()
+        if subject and subject_changed:
+            self._show_desktop_reset(subject)
+        return True
 
     def _sync_autostart(self):
         """让注册表状态与配置一致。"""
@@ -550,12 +589,18 @@ class App:
         config.save(self.cfg)
         self.desktop = self.cfg.get("desktop_path") or winapi.get_desktop_path()
         if self.desktop != old_desktop:
-            self.lesson_shortcuts.clear()
-            self.lesson_shortcuts.desktop = os.path.abspath(self.desktop)
-            self._lesson_shortcut_subject = None
+            with self._lesson_shortcut_lock:
+                self.lesson_shortcuts.clear()
+                self.lesson_shortcuts.desktop = os.path.abspath(self.desktop)
+                self._lesson_shortcut_subject = None
+                self._lesson_shortcut_initialized = False
+                self._lesson_shortcut_audit_tick = 0
         if not self.cfg.get("lesson_shortcuts"):
-            self.lesson_shortcuts.clear()
-            self._lesson_shortcut_subject = None
+            with self._lesson_shortcut_lock:
+                self.lesson_shortcuts.clear()
+                self._lesson_shortcut_subject = None
+                self._lesson_shortcut_initialized = False
+                self._lesson_shortcut_audit_tick = 0
         self.lesson_shortcuts.use_symlinks = bool(
             self.cfg.get("lesson_use_symlinks"))
         self._lesson_shortcut_refresh.set()
@@ -1198,16 +1243,26 @@ class App:
         info = lesson.current(cfg=self.cfg, ipc=self.lesson_ipc)
         subject = self._shortcut_subject_for_lesson(info)
         with self._lesson_shortcut_lock:
+            previous = self._lesson_shortcut_subject or ""
+            same_subject = bool(
+                getattr(self, "_lesson_shortcut_initialized", False) and subject
+                and subject == previous)
             if subject:
                 self.lesson_shortcuts.refresh(
                     subject,
                     self.cfg.get("lesson_shortcut_count", 5),
                     bool(self.cfg.get("lesson_sort_shortcuts")),
                     preserve_extra=bool(
-                        self.cfg.get("lesson_auto_extra_shortcuts")))
+                        same_subject
+                        and self.cfg.get("lesson_auto_extra_shortcuts")))
+                if getattr(
+                        self.lesson_shortcuts,
+                        "last_refresh_incomplete", False):
+                    self._lesson_shortcut_refresh.set()
             else:
                 self.lesson_shortcuts.clear()
             self._lesson_shortcut_subject = subject or None
+            self._lesson_shortcut_initialized = True
 
     def _prepare_link_after_copy(self, record):
         if not (self.cfg.get("classisland_enabled")
@@ -1221,19 +1276,39 @@ class App:
             return False
         sort_by_modified = bool(self.cfg.get("lesson_sort_shortcuts"))
         with self._lesson_shortcut_lock:
+            previous = getattr(
+                self, "_lesson_shortcut_subject", None) or ""
+            same_subject = bool(
+                getattr(self, "_lesson_shortcut_initialized", False)
+                and subject == previous)
             if (record.get("auto")
                     and info.get("segment") == "class"
                     and self.cfg.get("lesson_auto_extra_shortcuts")):
+                if not same_subject:
+                    # add_extra appends to the live set. Establish the new
+                    # lesson's baseline first; otherwise links from a
+                    # previous lesson (or an empty startup state) remain the
+                    # only known state when the polling worker wakes up.
+                    self.lesson_shortcuts.refresh(
+                        subject, self.cfg.get("lesson_shortcut_count", 5),
+                        sort_by_modified, preserve_extra=False)
                 link = self.lesson_shortcuts.add_extra(
                     subject, record["target"], sort_by_modified,
                     self.cfg.get("lesson_shortcut_count", 5))
-                return bool(link)
-            links = self.lesson_shortcuts.refresh(
-                subject, self.cfg.get("lesson_shortcut_count", 5),
-                sort_by_modified,
-                preserve_extra=bool(
-                    self.cfg.get("lesson_auto_extra_shortcuts")))
-            return bool(links)
+                ready = bool(link)
+            else:
+                links = self.lesson_shortcuts.refresh(
+                    subject, self.cfg.get("lesson_shortcut_count", 5),
+                    sort_by_modified,
+                    preserve_extra=bool(
+                        same_subject
+                        and self.cfg.get("lesson_auto_extra_shortcuts")))
+                ready = bool(links)
+            if getattr(self.lesson_shortcuts, "last_refresh_incomplete", False):
+                self._lesson_shortcut_refresh.set()
+            self._lesson_shortcut_subject = subject or None
+            self._lesson_shortcut_initialized = True
+            return ready
 
     def _shortcut_subject_for_lesson(self, info):
         if not info:
